@@ -17,6 +17,8 @@ ownerwatch disclosure draft 0xYourContract 0xYourProxyAdmin --rpc "$RPC" --name 
 
 `draft` reads each address and writes what it finds: the control graph, roles replayed from logs, Safe signers and thresholds, timelock delays. Pass every contract whose control you want to state.
 
+On `main` (the release after 0.16.0; `pip install git+https://github.com/imal1ice/ownerwatch.git` until then), `draft` also declares every timelock above your contracts as a component, with whoever can schedule, execute and cancel on it. A timelock's delay protects only as far as those roles are held apart, so they belong in the disclosure.
+
 ## 2. Review and edit (3 min)
 
 Open `erc-8241.json`. It is your disclosure, not an oracle: correct any label, drop an address that is out of scope, and add context a reader needs. The goal is a file that says exactly what your control surface is.
@@ -28,6 +30,19 @@ ownerwatch disclosure check erc-8241.json --rpc "$RPC"
 ```
 
 It pins every read to one block and exits non-zero on any mismatch, or on a power the chain shows that your disclosure leaves out. Fix the disclosure (or the contracts) until it passes, then commit `erc-8241.json`.
+
+### Reading the result
+
+The first line counts the records: `ok 13 · mismatch 0 · unverifiable 0 · undisclosed 0`. Every line below it is something to act on.
+
+| Line | What it means | What to do |
+|---|---|---|
+| `MISMATCH` | The file says one thing and the chain says another: a different owner, a stale delay, a changed threshold. | If the chain changed, update the file and raise `nonce`. If the file was wrong, correct it. |
+| `UNVERIFIABLE` | Chain state cannot settle this record: a power kind that lives off-chain, a power declared disabled, a node with no address, a role name with no hash, or an upgrade authority that sits in code. | Add the address or the `roleHash`. For a UUPS proxy, declare an `UPGRADE` power naming who holds it, and the check simulates the upgrade (on `main`). What remains is a statement your reader has to take on trust; say so. |
+| `UNDISCLOSED` | The chain shows control over a declared component that no power in the file declares: an owner, an upgrade admin, a role holder. | Declare the power, or remove the control on-chain. |
+| `OUT OF SCOPE` (on `main`) | The file leans on a timelock it names only as a controller, so who can schedule, execute and cancel on it is not part of the disclosure. | Draft again (the timelock becomes a component), or add the component and its role holders by hand. |
+
+Exit codes: `0` nothing to act on, `1` a mismatch or an undisclosed power (with `--strict`, on `main`, also anything out of scope), `2` the chain could not be read, which proves nothing either way.
 
 ## 4. Keep it honest in CI (2 min)
 
