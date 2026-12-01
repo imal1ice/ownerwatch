@@ -449,8 +449,12 @@ def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, r
         if owner:
             powers.append({"powerId": f"ownership-{cid}", "kind": "OWNERSHIP", "enabled": True, "target": cid,
                            "controllerNodeId": nid(owner)})
-        # everyone the chain names on this contract: tried below as the upgrader when no slot names one
+        # everyone the chain names on this contract: tried below as the upgrader when no slot names one. That includes
+        # one hop through a contract it names -- a role registry whose owner is the only account allowed to upgrade
         holders_seen: list[str] = [x for x in (owner, r.admin, *r.wards) if x and x != r.address]
+        for named in r.named.values():
+            reg = p.seen.get(named)
+            holders_seen += [x for x in (named, reg.owner if reg else None, reg.admin if reg else None) if x and x != r.address]
         for rh, holders in ck.observed_roles(r).items():
             role = ck._role_label(r.address, rh)
             for h in holders:

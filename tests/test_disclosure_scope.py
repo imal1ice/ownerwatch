@@ -298,6 +298,35 @@ def test_a_uups_disclosure_without_an_upgrade_power_reads_as_before(uups):
     assert report["undisclosed"] == [] and report["summary"]["mismatch"] == 0
 
 
+def test_an_upgrade_gated_through_a_role_registry_is_found_and_proven(anvil, artifacts):  # noqa: F811
+    """The proxy has no owner() and no slot names its upgrader: it asks roleRegistry() who may upgrade, and the registry's
+    owner is a timelock. The draft follows the registry, proves the timelock by simulation, and declares the timelock
+    with its own role holders."""
+    w3 = anvil
+    acct = w3.eth.accounts
+    tl = _deploy(w3, *artifacts["RoleTimelockLike"])
+    _send(w3, tl.functions.grantRole(PROPOSER, acct[5]))
+    registry = _deploy(w3, *artifacts["SettableOwner"])
+    _send(w3, registry.functions.setOwner(tl.address))
+    impl = _deploy(w3, *artifacts["RegistryUUPSImplLike"])
+    proxy = _deploy(w3, *artifacts["ERC1967ProxyLike"])
+    w3.eth.wait_for_transaction_receipt(w3.eth.send_transaction(
+        {"from": acct[0], "to": proxy.address, "data": "0x" + impl.address[2:].lower().rjust(64, "0")}))
+    via = w3.eth.contract(address=proxy.address, abi=artifacts["RegistryUUPSImplLike"][0])
+    _send(w3, via.functions.initialize(registry.address))
+    n = Prober(w3).probe(proxy.address)
+    assert n.owner is None and n.proxy_admin is None and list(n.named.values()) == [registry.address]
+    d = draft(w3, [proxy.address], "T", **REPLAY)
+    [up] = [p for p in d["powers"] if p["kind"] == "UPGRADE"]
+    assert next(x["address"] for x in d["nodes"] if x["nodeId"] == up["controllerNodeId"]) == tl.address
+    assert up["delay"] == 86400                                             # the upgrade waits the timelock's delay
+    assert tl.address in [c["address"] for c in d["components"]]            # and the timelock is a component of its own
+    assert any(p.get("role") == "PROPOSER_ROLE" for p in d["powers"])
+    report = Checker(w3, **REPLAY).check(d)
+    assert report["summary"]["mismatch"] == 0 and report["summary"]["unverifiable"] == 0
+    assert report["undisclosed"] == [] and report["outOfScope"] == []
+
+
 # ---- a role with no getter still has a name
 
 def test_role_names_come_from_the_verified_source_when_there_is_no_getter(anvil, artifacts, monkeypatch):  # noqa: F811

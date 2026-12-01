@@ -601,3 +601,16 @@ contract RoleTimelockLike {
         emit RoleGranted(role, account, msg.sender);
     }
 }
+
+/// UUPS gated through a registry the contract names: only the registry's owner may upgrade. No slot names the upgrader
+/// and the contract itself has no owner(), so the only way to find who holds the upgrade is to follow roleRegistry().
+contract RegistryUUPSImplLike {
+    address public roleRegistry;
+    bytes32 internal constant IMPL = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
+    function initialize(address registry) external { require(roleRegistry == address(0), "initialized"); roleRegistry = registry; }
+    function upgradeToAndCall(address impl, bytes calldata) external payable {
+        require(msg.sender == SettableOwner(roleRegistry).owner(), "OnlyUpgradeTimelock");
+        assembly { sstore(IMPL, impl) }
+    }
+}
+

@@ -70,6 +70,8 @@ NAMED_GETTERS = {
     "valuationManager()": "valuationManager() (sets the NAV)",
     "curator()": "curator()",
     "guardian()": "guardian()",
+    # a contract that keeps its roles in a separate registry and asks it who may act (upgrades included)
+    "roleRegistry()": "roleRegistry() (holds the roles this contract checks)",
 }
 # Selectors checked on AccessManaged targets when no verified ABI is available
 AM_FALLBACK_FNS = ["upgradeToAndCall(address,bytes)", "setAuthority(address)", "pause()", "unpause()",
