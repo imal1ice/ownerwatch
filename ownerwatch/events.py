@@ -551,6 +551,8 @@ def _safe_indexed(spec_name: str) -> EventSpec:
 
 VARIANTS: list[EventSpec] = [
     _single("ProposalExecuted", "uint256", "id", True, "high", "timelock proposal {id} executed", "EmergencyProtectedTimelock"),
+    # Aave Governance V3 indexes the proposal id; OpenZeppelin's Governor leaves it in the data
+    _single("ProposalCanceled", "uint256", "proposalId", True, "medium", "proposal {proposalId} cancelled", "Governor"),
     *[_safe_indexed(n) for n in ("AddedOwner", "RemovedOwner", "EnabledModule", "DisabledModule", "ChangedGuard",
                                  "ChangedFallbackHandler", "ExecutionSuccess", "ExecutionFailure")],
     # older OpenZeppelin/zOS proxies, USDC among them, leave the implementation in the data

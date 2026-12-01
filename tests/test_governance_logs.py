@@ -1,8 +1,8 @@
 """Decoding of governance events recorded on Ethereum mainnet (tests/fixtures/governance_logs.json).
 
 Every log here is real: one or more per event type ownerwatch learned for Sky's pause and chief, Lido's
-Dual Governance and Emergency Protected Timelock, Rocket Pool's DAOs, CoW's solver allow-list, Gearbox's ACL
-and the 0x Settler deployer. No node is needed: the decoders only read the log itself."""
+Dual Governance and Emergency Protected Timelock, Rocket Pool's DAOs, CoW's solver allow-list, Gearbox's ACL,
+the 0x Settler deployer and Aave Governance V3's cancellation (the Governor event with its id indexed). No node is needed: the decoders only read the log itself."""
 import json
 from pathlib import Path
 
@@ -70,6 +70,7 @@ def test_every_recorded_log_decodes(watcher):
     ("0xd400da6c", "UnpausableAdminAdded", "GearboxACL", "unpausable admin added"),
     ("0x1998397e", "UnpausableAdminRemoved", "GearboxACL", "unpausable admin removed"),
     ("0xaa94c583", "Deployed", "SettlerDeployer", "new code deployed for feature"),
+    ("0x789cf55b", "ProposalCanceled", "Governor", "proposal 546 cancelled"),      # Aave Governance V3: indexed id
 ])
 def test_event_names_and_messages(watcher, prefix, event, source, text):
     for alert in decoded(watcher, prefix):
