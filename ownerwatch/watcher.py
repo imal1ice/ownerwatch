@@ -17,8 +17,8 @@ from .config import Config
 from .decode import describe_call, describe_signature_call
 from .safe import SafeQueueWatcher, SafeTarget
 from .events import (ADMIN_TOPICS, BY_TOPIC, DG_STATES, ERC721_TRANSFER_SPEC, ERC1155_BATCH_SPEC, ERC1155_SINGLE_SPEC,
-                     ERC1155_TOPICS, NOTE_SPECS, TRANSFER_SPEC, TRANSFER_TOPIC,
-                     VARIANTS_BY_TOPIC)
+                     ERC1155_TOPICS, GOVERNOR_EXECUTED_INDEXED, LIDO_EMERGENCY_PROTECTED_TIMELOCK, NOTE_SPECS, TRANSFER_SPEC,
+                     TRANSFER_TOPIC, VARIANTS_BY_TOPIC)
 
 log = logging.getLogger("ownerwatch")
 
@@ -300,6 +300,8 @@ class Watcher:
             raise error
         args = {k: (_hex(v) if isinstance(v, (bytes, bytearray)) else v) for k, v in dict(ev["args"]).items()}
         addr = Web3.to_checksum_address(lg["address"])
+        if (spec.name, spec.source) == ("ProposalExecuted", "EmergencyProtectedTimelock") and addr != LIDO_EMERGENCY_PROTECTED_TIMELOCK:
+            spec = GOVERNOR_EXECUTED_INDEXED     # same layout, another contract: a Governor that indexes the id
         if spec.name == "ProposalCreated":
             args["ntargets"] = len(args.get("targets") or [])
             lines = [ln.strip() for ln in str(args.get("description") or "").splitlines() if ln.strip()]

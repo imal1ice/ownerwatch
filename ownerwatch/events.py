@@ -558,6 +558,11 @@ VARIANTS: list[EventSpec] = [
     # older OpenZeppelin/zOS proxies, USDC among them, leave the implementation in the data
     _single("Upgraded", "address", "implementation", False, "critical", "proxy implementation upgraded to {implementation}", "ERC-1967"),
 ]
+# ProposalExecuted(uint256 indexed) is the same log for Lido's Emergency Protected Timelock and for a Governor that
+# indexes the proposal id (Aave Governance V3). The layout cannot tell them apart, so the address does: Lido's
+# timelock is one known contract, and everything else that emits this layout is read as a Governor.
+LIDO_EMERGENCY_PROTECTED_TIMELOCK = "0xCE0425301C85c5Ea2A0873A2dEe44d78E02D2316"
+GOVERNOR_EXECUTED_INDEXED = _single("ProposalExecuted", "uint256", "id", True, "high", "proposal {id} executed", "Governor")
 VARIANTS_BY_TOPIC: dict[str, list[EventSpec]] = {}
 for _v in VARIANTS:
     VARIANTS_BY_TOPIC.setdefault(_norm(topic0(_v.signature)), []).append(_v)

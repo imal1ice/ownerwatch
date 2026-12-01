@@ -59,7 +59,6 @@ def test_every_recorded_log_decodes(watcher):
     ("0x2b07094b", "Lift", "DSChief", "new hat lifted in the chief"),
     ("0x24ae498e", "ProposalSubmitted", "EmergencyProtectedTimelock", "calls"),
     ("0x8b9c2cfe", "ProposalScheduled", "EmergencyProtectedTimelock", "scheduled for execution"),
-    ("0x712ae138", "ProposalExecuted", "EmergencyProtectedTimelock", "timelock proposal"),
     ("0x232ce03d", "ProposalSubmitted", "DualGovernance", "Dual Governance proposal"),
     ("0x401dce14", "DualGovernanceStateChanged", "DualGovernance", "Dual Governance state "),
     ("0x3b7c90df", "ProposalExecuted", "RocketDAO", "Rocket Pool DAO proposal"),
@@ -77,6 +76,16 @@ def test_event_names_and_messages(watcher, prefix, event, source, text):
         assert (alert.event, alert.source) == (event, source)
         assert text in alert.message
         assert alert.tx_hash.startswith("https://etherscan.io/tx/0x")
+
+
+def test_an_indexed_execution_is_named_by_its_contract(watcher):
+    """ProposalExecuted(uint256 indexed) is one layout for two kinds of contract. Lido's Emergency Protected Timelock
+    keeps its name; Aave Governance V3, which emits the same log, is a Governor and not a timelock."""
+    by_addr = {a.contract: a for a in decoded(watcher, "0x712ae138")}
+    lido = by_addr["0xCE0425301C85c5Ea2A0873A2dEe44d78E02D2316"]
+    aave = by_addr["0x9AEE0B04504CeF83A65AC3f0e838D0593BCb2BC7"]
+    assert (lido.source, lido.message.startswith("timelock proposal ")) == ("EmergencyProtectedTimelock", True)
+    assert (aave.source, aave.message, aave.severity) == ("Governor", "proposal 545 executed", "high")
 
 
 def test_spell_plot_reads_the_spell_and_eta_from_calldata(watcher):
