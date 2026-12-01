@@ -10,6 +10,7 @@ the selector.
 from __future__ import annotations
 
 import logging
+import re
 
 import requests
 
@@ -64,6 +65,31 @@ def verified_abi(chain_id: int, address: str) -> list | None:
         log.debug("sourcify lookup failed: %s", e)
     _abi_cache[key] = abi
     return abi
+
+
+_literal_cache: dict[tuple[int, str], list[str]] = {}
+_KECCAK_LITERAL = re.compile(r'keccak256\(\s*(?:bytes\(\s*)?"([^"\\]{1,80})"')
+
+
+def verified_keccak_literals(chain_id: int, address: str) -> list[str]:
+    """Every string a contract's verified source hashes with keccak256("..."), from Sourcify. A role declared
+    `bytes32 private constant PAUSE_ROLE = keccak256("PAUSE_ROLE")` has no getter, so the ABI cannot name it; the
+    source can. The caller hashes each string itself, so a literal that is not a role names nothing."""
+    key = (chain_id, address.lower())
+    if key in _literal_cache:
+        return _literal_cache[key]
+    out: list[str] = []
+    try:
+        r = requests.get(f"https://sourcify.dev/server/v2/contract/{chain_id}/{address}", params={"fields": "sources"}, timeout=15)
+        if r.status_code == 200:
+            found: set[str] = set()
+            for src in (r.json().get("sources") or {}).values():
+                found.update(_KECCAK_LITERAL.findall(src.get("content") or ""))
+            out = sorted(found)
+    except Exception as e:  # noqa: BLE001
+        log.debug("sourcify source lookup failed: %s", e)
+    _literal_cache[key] = out
+    return out
 
 
 MAX_ARG = 80      # characters per argument before clipping

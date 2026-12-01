@@ -13,8 +13,8 @@ from web3 import Web3
 
 from . import __version__
 from .alerts import redact
-from .probe import (ADMIN_SLOT, AM_PUBLIC_ROLE, BEACON_SLOT, IMPL_SLOT, LEGACY_ADMIN_SLOT, LEGACY_IMPL_SLOTS, ROLES,
-                    SAFE_GUARD_SLOT, ZERO, Node, Prober, _clone_target, _pad, _sel)
+from .probe import (ADMIN_SLOT, AM_PUBLIC_ROLE, BEACON_SLOT, IMPL_SLOT, LEGACY_ADMIN_SLOT, LEGACY_IMPL_SLOTS, MULTISIG_KINDS,
+                    ROLES, SAFE_GUARD_SLOT, TARGET_PROXY_FNS, ZERO, Node, Prober, _clone_target, _pad, _sel)
 
 RPC_ENV = "OWNERWATCH_RPC_URL"
 # (slot, Solidity constant, label); only the ERC-1967 three are pinned when empty, on proxies
@@ -187,6 +187,10 @@ class _Writer:
         self._getters(t)
         if n.kind == "safe":
             self._safe(t)
+        if n.kind == "legacy-multisig":
+            # Gnosis MultiSigWallet: the same two facts as a Safe, under its own getter for the threshold
+            self.pin(t, "safe_threshold", n.address, "required()", "uint", n.safe_threshold)
+            self.pin_list(t, "safe_owners", n.address, "getOwners()", ["address[]"], expect=n.safe_owners)
         if n.diamond:
             self._diamond(t)
         self._delay(t)
@@ -243,6 +247,12 @@ class _Writer:
             b = self.p.seen.get(n.beacon)
             if b is not None and n.proxy_admin and n.proxy_admin in (b.owner, b.proxy_admin, b.admin):
                 t.done.add("proxy_admin")     # pinned in the beacon's own test
+        if n.upgrade_fn:
+            # a setTarget-style proxy: the logic contract is behind a getter, not a slot, and the swap is held by owner()
+            getter = next(g for g, f in TARGET_PROXY_FNS.items() if f == n.upgrade_fn)
+            self.pin(t, "implementation", n.address, getter, "address", int(n.implementation, 16))
+            if n.proxy_admin and n.proxy_admin == n.owner:
+                t.done.add("proxy_admin")     # pinned as owner() below
         if n.proxy_admin and "proxy_admin" not in t.done:
             want = int(n.proxy_admin, 16)
             if n.admin_factory:
@@ -352,7 +362,7 @@ class _Writer:
         n = t.n
         # exactly one word, as the probe requires: a catch-all fallback answers every call with more
         sup = self.call(n.address, _sel("hasRole(bytes32,address)") + bytes(32) + _pad(ZERO))
-        if n.kind in ("eoa", "safe") or sup is None or len(sup) != 32:
+        if n.kind in ("eoa", *MULTISIG_KINDS) or sup is None or len(sup) != 32:
             for name, holders in n.roles.items():
                 t.why.update({f"role {name} {h}": f"hasRole(bytes32,address) does not answer at block {self.block}" for h in holders})
             return
@@ -518,7 +528,7 @@ class _Writer:
         out += ["", "pragma solidity >=0.8.12 <0.9.0;", "", _VM, "", "contract AdminSurface {", _HEADER.replace("@ENV@", RPC_ENV).replace("@CHAIN@", str(chain_id))]
         for name, t in tests:
             n = t.n
-            out.append(f"    // {n.address}: {n.kind}" + (f" {n.safe_threshold}-of-{len(n.safe_owners)}" if n.kind == "safe" else ""))
+            out.append(f"    // {n.address}: {n.kind}" + (f" {n.safe_threshold}-of-{len(n.safe_owners)}" if n.kind in MULTISIG_KINDS else ""))
             out += [f"    // not pinned: {_text(g)}" for g in t.gaps]
             if not t.lines:
                 out += ["    // nothing to pin: the probe read no admin state here", ""]

@@ -528,3 +528,76 @@ contract SafeWithGuardLike {
         m = new address[](0); next = address(0x1);
     }
 }
+
+/// Gnosis MultiSigWallet surface (the wallet before the Safe): required() of getOwners(), and no getThreshold().
+/// Read as a plain contract its threshold is invisible; the probe must report it as a multisig with its 2-of-3.
+contract LegacyMultisigLike {
+    function required() external pure returns (uint256) { return 2; }
+    function getOwners() external pure returns (address[] memory o) {
+        o = new address[](3);
+        o[0] = address(0x1001); o[1] = address(0x1002); o[2] = address(0x1003);
+    }
+}
+
+/// Synthetix-style proxy: the logic contract sits in `target` and setTarget() swaps it. No ERC-1967 slot is used, so
+/// from slots alone this reads as a fixed, owned contract. The probe must report it upgradeable, held by owner().
+contract TargetProxyLike {
+    address public owner = msg.sender;
+    address public target;
+    function setTarget(address t) external { require(msg.sender == owner, "owner"); target = t; }
+}
+
+/// The same proxy with the swap held by an address that is not owner(): the probe must not assume the owner holds it.
+contract TargetProxyOtherGate {
+    address public owner = msg.sender;
+    address public target;
+    address internal gate = address(0xBEEF);
+    function seed(address t) external { require(target == address(0), "seeded"); target = t; }
+    function setTarget(address t) external { require(msg.sender == gate, "gate"); target = t; }
+}
+
+/// UUPS: the proxy holds only the ERC-1967 implementation slot. The upgrade function and its gate live in the
+/// implementation's code, so no slot names who upgrades; only a simulated upgrade settles it.
+contract UUPSImplLike {
+    address public owner;
+    bytes32 internal constant IMPL = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
+    function initialize() external { require(owner == address(0), "initialized"); owner = msg.sender; }
+    function upgradeToAndCall(address impl, bytes calldata) external payable {
+        require(msg.sender == owner, "owner");
+        assembly { sstore(IMPL, impl) }
+    }
+}
+
+contract ERC1967ProxyLike {
+    bytes32 internal constant IMPL = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
+    constructor() { }
+    fallback() external payable {
+        // the first call names the implementation (calldata: 32 bytes, the address); every later one is delegated
+        assembly {
+            let impl := sload(IMPL)
+            if iszero(impl) {
+                sstore(IMPL, calldataload(0))
+                return(0, 0)
+            }
+            calldatacopy(0, 0, calldatasize())
+            let ok := delegatecall(gas(), impl, 0, calldatasize(), 0, 0)
+            returndatacopy(0, 0, returndatasize())
+            switch ok case 0 { revert(0, returndatasize()) } default { return(0, returndatasize()) }
+        }
+    }
+}
+
+/// OpenZeppelin TimelockController surface with its AccessControl roles and their logs: getMinDelay() and who holds
+/// PROPOSER_ROLE, EXECUTOR_ROLE and CANCELLER_ROLE. It administers itself, as the real one does.
+contract RoleTimelockLike {
+    event RoleGranted(bytes32 indexed role, address indexed account, address indexed sender);
+    event RoleRevoked(bytes32 indexed role, address indexed account, address indexed sender);
+    mapping(bytes32 => mapping(address => bool)) public hasRole;
+    constructor() { _grant(bytes32(0), address(this)); }
+    function getMinDelay() external pure returns (uint256) { return 86400; }
+    function grantRole(bytes32 role, address account) external { _grant(role, account); }
+    function _grant(bytes32 role, address account) internal {
+        hasRole[role][account] = true;
+        emit RoleGranted(role, account, msg.sender);
+    }
+}

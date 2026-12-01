@@ -58,7 +58,7 @@ _SEVERITY_LEADS = [
             "on-chain check, can change the contract."),
     ("no-delay", "This report found a privileged path with no enforced timelock: an owner, upgrade or role change "
                  "takes effect immediately, with no on-chain window to react."),
-    ("1-of-n", "This report found a 1-of-N Safe on an admin path: a single signer is enough to exercise it."),
+    ("1-of-n", "This report found a 1-of-N multisig on an admin path: a single signer is enough to exercise it."),
     ("module-bypass", "This report found a Safe module that can act without the signers, bypassing the multisig."),
 ]
 
@@ -80,7 +80,7 @@ def _top_risk_class(prober) -> str | None:
     # a privileged path with no enforced delay (a zero-delay timelock, or a core role / owner with no timelock)
     if has("timelock delay is 0", "no timelock or multisig on-chain", "no multisig on-chain", "with no timelock"):
         return "no-delay"
-    if has("1-of-N Safe"):
+    if has("1-of-N Safe", "1-of-N multisig"):
         return "1-of-n"
     if has("can execute without the signers"):
         return "module-bypass"
@@ -167,6 +167,9 @@ def main(argv: list[str] | None = None) -> int:
     dd.add_argument("--logs-rpc", default=None, help="RPC for eth_getLogs (default: a public full-history gateway, else --rpc)")
     dd.add_argument("--from-block", type=int, default=None, help="first block of the role replay (default: creation block)")
     dd.add_argument("--block", type=int, default=None, help="read at this block (default: latest)")
+    dd.add_argument("--no-expand-timelocks", dest="expand_timelocks", action="store_false",
+                    help="leave each timelock as a node with its delay only, instead of declaring it as a component with "
+                         "who can schedule, execute and cancel on it")
     dc = dsub.add_parser("check", help="check an ERC-8241 disclosure (JSON) against chain state; exit 1 on any mismatch or undisclosed power")
     dc.add_argument("file")
     dc.add_argument("--rpc", required=True)
@@ -176,6 +179,8 @@ def main(argv: list[str] | None = None) -> int:
     dc.add_argument("--from-block", type=int, default=None, help="first block of the role replay (default: creation block)")
     dc.add_argument("--block", type=int, default=None, help="pin every read to this block (default: latest)")
     dc.add_argument("--json", action="store_true", help="print the full report as JSON")
+    dc.add_argument("--strict", action="store_true",
+                    help="also exit 1 when the disclosure leans on a timelock it does not declare as a component (out of scope)")
     dc.add_argument("--badge", metavar="PATH", help="also write a shields.io endpoint-badge JSON (control disclosure: verified / N issues) to PATH")
     di = dsub.add_parser("init", help="scaffold the whole flow in one step: draft the disclosure, write a CI workflow that checks it and emits a status badge, and print the README snippet")
     di.add_argument("addresses", nargs="+")
@@ -187,6 +192,8 @@ def main(argv: list[str] | None = None) -> int:
     di.add_argument("--logs-rpc", default=None, help="RPC for eth_getLogs (default: a public full-history gateway, else --rpc)")
     di.add_argument("--from-block", type=int, default=None, help="first block of the role replay (default: creation block)")
     di.add_argument("--block", type=int, default=None, help="read at this block (default: latest)")
+    di.add_argument("--no-expand-timelocks", dest="expand_timelocks", action="store_false",
+                    help="leave each timelock as a node with its delay only, instead of declaring it as a component")
     a = p.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stderr)
@@ -199,11 +206,12 @@ def main(argv: list[str] | None = None) -> int:
         opts = dict(roles_from_logs=a.roles_from_logs, logs_w3=logs_w3, from_block=a.from_block)
         try:
             if a.dcmd == "draft":
-                print(json.dumps(draft(w3, a.addresses, a.name, a.block, **opts), indent=2))
+                print(json.dumps(draft(w3, a.addresses, a.name, a.block, expand_timelocks=a.expand_timelocks, **opts), indent=2))
                 return 0
             if a.dcmd == "init":
                 base = Path(a.dir)
-                discl = draft(w3, a.addresses, a.name, a.block, **opts)   # chain read first; files written only on success
+                # chain read first; files written only on success
+                discl = draft(w3, a.addresses, a.name, a.block, expand_timelocks=a.expand_timelocks, **opts)
                 disc_path = base / "erc-8241.json"
                 disc_path.write_text(json.dumps(discl, indent=2))
                 wf_path = base / ".github" / "workflows" / "control-disclosure.yml"
@@ -232,7 +240,9 @@ def main(argv: list[str] | None = None) -> int:
                 "message": "verified" if bad == 0 else f"{bad} issue" + ("" if bad == 1 else "s"),
                 "color": "brightgreen" if bad == 0 else "red"}))
         print(json.dumps(report, indent=2) if a.json else render(report))
-        return 1 if report["summary"]["mismatch"] or report["summary"]["undisclosed"] else 0
+        if report["summary"]["mismatch"] or report["summary"]["undisclosed"]:
+            return 1
+        return 1 if a.strict and report["summary"]["outOfScope"] else 0
 
     if a.cmd == "collateral":
         from .collateral import NotAVault, build

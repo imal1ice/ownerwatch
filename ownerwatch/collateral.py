@@ -76,7 +76,7 @@ EXPLORERS = {1: ["https://eth.blockscout.com/api", "https://api.routescan.io/v2/
              10: ["https://optimism.blockscout.com/api"], 100: ["https://gnosis.blockscout.com/api"], 137: ["https://polygon.blockscout.com/api"],
              8453: ["https://base.blockscout.com/api"], 42161: ["https://arbitrum.blockscout.com/api"]}
 ROLE_GRANTED = "0x" + bytes(Web3.keccak(text="RoleGranted(bytes32,address,address)")).hex()
-KIND_LABEL = {"safe": "Safe", "timelock": "Timelock", "legacy-timelock": "Timelock", "proxy": "Proxy", "access-manager": "AccessManager"}
+KIND_LABEL = {"safe": "Safe", "legacy-multisig": "Multisig", "timelock": "Timelock", "legacy-timelock": "Timelock", "proxy": "Proxy", "access-manager": "AccessManager"}
 
 
 class NotAVault(ValueError):
@@ -427,7 +427,7 @@ class CollateralReport:
     def _role_hints(self, only: list[str] | None = None) -> None:
         """For every AccessControl contract found that does not list its members (or those in `only`), test each account
         an explorer saw granted a role, at the pinned block."""
-        nodes = [n for n in self.prober.seen.values() if n.kind not in ("eoa", "safe", "access-manager") and n.address not in self.hinted
+        nodes = [n for n in self.prober.seen.values() if n.kind not in ("eoa", "safe", "legacy-multisig", "access-manager") and n.address not in self.hinted
                  and (only is None or n.address in only)]
         if not nodes:
             return
@@ -543,6 +543,9 @@ class CollateralReport:
             return f"EOA {a}", "EOA", 0, True
         if n.kind == "safe":
             k = f"{n.safe_threshold}-of-{len(n.safe_owners)} Safe" + (f" with {len(n.safe_modules)} module(s)" if n.safe_modules else "")
+            return f"{k} {a}", k, 0, True
+        if n.kind == "legacy-multisig":
+            k = f"{n.safe_threshold}-of-{len(n.safe_owners)} multisig"
             return f"{k} {a}", k, 0, True
         if addr in seen:        # a proposer the timelock itself controls, say: it adds no way around the timelock
             return f"back to {a}", "loop", 0, True

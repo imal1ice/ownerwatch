@@ -1,0 +1,312 @@
+"""What a disclosure can pass without saying, found by a field test of 0.16.0: a timelock left as a bare node, an older
+multisig read as a plain contract, a proxy that swaps its logic through setTarget(), a UUPS upgrade no slot names, and
+a role whose constant has no getter."""
+import json
+import shutil
+
+import pytest
+from web3 import Web3
+
+from ownerwatch.cli import main
+from ownerwatch.disclosure import Checker, draft, manifest_hash, render
+from ownerwatch.probe import Prober, describe, suggest_config
+from tests.test_foundry import _forge, _generate, _test_for
+from tests.test_watcher import _deploy, anvil, artifacts  # noqa: F401  (fixtures)
+
+pytestmark = pytest.mark.skipif(shutil.which("anvil") is None, reason="foundry not installed")
+
+PROPOSER, EXECUTOR, CANCELLER = (Web3.keccak(text=n) for n in ("PROPOSER_ROLE", "EXECUTOR_ROLE", "CANCELLER_ROLE"))
+REPLAY = dict(roles_from_logs=True, from_block=0)
+
+
+@pytest.fixture(autouse=True)
+def _read_latest(anvil):  # noqa: F811
+    """A Checker pins the shared provider to the block it read; each test starts from the latest block again."""
+    anvil.eth.default_block = "latest"
+
+
+def _send(w3, fn, sender=None):
+    w3.eth.wait_for_transaction_receipt(fn.transact({"from": sender or w3.eth.accounts[0]}))
+
+
+@pytest.fixture
+def timelocked(anvil, artifacts):  # noqa: F811
+    """A contract owned by a timelock on which one key (accounts[5]) is the only proposer, executor and canceller."""
+    w3 = anvil
+    tl = _deploy(w3, *artifacts["RoleTimelockLike"])
+    for role in (PROPOSER, EXECUTOR, CANCELLER):
+        _send(w3, tl.functions.grantRole(role, w3.eth.accounts[5]))
+    owned = _deploy(w3, *artifacts["SettableOwner"])
+    _send(w3, owned.functions.setOwner(tl.address))
+    return w3, owned, tl
+
+
+# ---- a timelock is a component, not only a node
+
+def test_draft_declares_a_timelock_as_a_component_with_its_role_holders(timelocked):
+    w3, owned, tl = timelocked
+    d = draft(w3, [owned.address], "T", **REPLAY)
+    assert [c["address"] for c in d["components"]] == [owned.address, tl.address]
+    assert d["scope"]["components"] == [c["componentId"] for c in d["components"]]
+    tl_cid = d["components"][1]["componentId"]
+    held = {(p["role"], next(n["address"] for n in d["nodes"] if n["nodeId"] == p["controllerNodeId"]))
+            for p in d["powers"] if p["target"] == tl_cid}
+    key = w3.eth.accounts[5]
+    assert held == {("DEFAULT_ADMIN_ROLE", tl.address), ("PROPOSER_ROLE", key), ("EXECUTOR_ROLE", key), ("CANCELLER_ROLE", key)}
+    report = Checker(w3, **REPLAY).check(d)
+    assert report["summary"]["mismatch"] == 0 and report["undisclosed"] == [] and report["outOfScope"] == []
+
+
+def test_a_timelock_left_as_a_node_checks_clean_but_is_named_out_of_scope(timelocked):
+    """The shape 0.16.0 drafted: every record matches the chain and nothing is undisclosed, while the one key that
+    holds every role on the timelock appears nowhere in the file. The check has to say so."""
+    w3, owned, tl = timelocked
+    d = draft(w3, [owned.address], "T", expand_timelocks=False, **REPLAY)
+    assert [c["address"] for c in d["components"]] == [owned.address]
+    assert w3.eth.accounts[5] not in json.dumps(d)
+    report = Checker(w3, **REPLAY).check(d)
+    assert report["summary"]["mismatch"] == 0 and report["undisclosed"] == []
+    assert report["summary"]["outOfScope"] == 1
+    [o] = report["outOfScope"]
+    assert o["address"] == tl.address and o["delay"] == 86400 and o["complete"] is True
+    assert {(h["role"], h["holder"], h["holderType"]) for h in o["observed"]} == {
+        ("DEFAULT_ADMIN_ROLE", tl.address, "TIMELOCK"), ("PROPOSER_ROLE", w3.eth.accounts[5], "EOA"),
+        ("EXECUTOR_ROLE", w3.eth.accounts[5], "EOA"), ("CANCELLER_ROLE", w3.eth.accounts[5], "EOA")}
+    text = render(report)
+    assert "out of scope 1" in text and f"OUT OF SCOPE timelock {tl.address}" in text
+    assert f"PROPOSER_ROLE {w3.eth.accounts[5]} (EOA)" in text
+
+
+def test_out_of_scope_fails_the_check_only_when_strict(timelocked, tmp_path, capsys):
+    w3, owned, _ = timelocked
+    rpc = w3.provider.endpoint_uri
+    args = ["--rpc", rpc, "--from-block", "0", "--logs-rpc", rpc]
+    assert main(["disclosure", "draft", owned.address, "--name", "T", "--no-expand-timelocks", *args]) == 0
+    f = tmp_path / "node-only.json"
+    f.write_text(capsys.readouterr().out)
+    assert main(["disclosure", "check", str(f), *args]) == 0             # a note, not a failure: old files keep passing
+    assert "OUT OF SCOPE" in capsys.readouterr().out
+    assert main(["disclosure", "check", str(f), "--strict", *args]) == 1
+    capsys.readouterr()
+    assert main(["disclosure", "draft", owned.address, "--name", "T", *args]) == 0
+    f.write_text(capsys.readouterr().out)
+    assert main(["disclosure", "check", str(f), "--strict", *args]) == 0  # the default draft has nothing out of scope
+
+
+def test_an_open_executor_is_declared_as_anyone(timelocked):
+    w3, owned, tl = timelocked
+    _send(w3, tl.functions.grantRole(EXECUTOR, "0x" + "00" * 20))
+    d = draft(w3, [owned.address], "T", **REPLAY)
+    anyone = next(n for n in d["nodes"] if n["nodeId"] == "anyone")
+    assert anyone["address"] == "0x" + "00" * 20
+    assert any(p.get("role") == "EXECUTOR_ROLE" and p["controllerNodeId"] == "anyone" for p in d["powers"])
+    report = Checker(w3, **REPLAY).check(d)
+    assert report["summary"]["mismatch"] == 0 and report["undisclosed"] == []
+
+
+def test_a_compound_style_timelock_declares_its_admin(anvil, artifacts):  # noqa: F811
+    """A Compound-style timelock has no owner(): its admin() holds every call it has. That is its OWNERSHIP."""
+    w3 = anvil
+    tl = _deploy(w3, *artifacts["CompoundTimelockLike"])
+    owned = _deploy(w3, *artifacts["SettableOwner"])
+    _send(w3, owned.functions.setOwner(tl.address))
+    d = draft(w3, [owned.address], "T")
+    tl_cid = next(c["componentId"] for c in d["components"] if c["address"] == tl.address)
+    [power] = [p for p in d["powers"] if p["target"] == tl_cid]
+    assert power["kind"] == "OWNERSHIP"
+    assert next(n["address"] for n in d["nodes"] if n["nodeId"] == power["controllerNodeId"]) == w3.eth.accounts[0]
+    assert any(e["kind"] == "OWNER_OF" and e["to"].startswith("timelock-") for e in d["edges"])
+    report = Checker(w3).check(d)
+    assert report["summary"]["mismatch"] == 0 and report["undisclosed"] == [] and report["outOfScope"] == []
+    d["powers"] = [p for p in d["powers"] if p["target"] != tl_cid]         # the admin left out
+    assert [(u["kind"], u["holder"]) for u in Checker(w3).check(d)["undisclosed"]] == [("OWNERSHIP", w3.eth.accounts[0])]
+
+
+# ---- an older multisig is a multisig
+
+def test_legacy_multisig_is_read_with_its_threshold(anvil, artifacts, tmp_path):  # noqa: F811
+    w3 = anvil
+    ms = _deploy(w3, *artifacts["LegacyMultisigLike"])
+    owned = _deploy(w3, *artifacts["SettableOwner"])
+    _send(w3, owned.functions.setOwner(ms.address))
+    p = Prober(w3)
+    p.probe(owned.address)
+    n = p.seen[ms.address]
+    assert n.kind == "legacy-multisig" and n.safe_threshold == 2 and len(n.safe_owners) == 3
+    assert "multisig 2-of-3" in describe(n)
+    cfg = suggest_config(p, "http://x", "anvil", "eth", "Test")
+    assert "Test Multisig" in cfg and "safes:" not in cfg          # not a Safe: the Safe Transaction Service does not know it
+    d = draft(w3, [owned.address], "T")
+    node = next(x for x in d["nodes"] if x["address"] == ms.address)
+    assert (node["type"], node["threshold"], node["controllerCount"]) == ("MULTISIG", 2, 3)
+    assert Checker(w3).check(d)["summary"]["mismatch"] == 0
+    node["threshold"] = 3
+    report = Checker(w3).check(d)
+    assert any(r["status"] == "mismatch" and "threshold declared 3, on-chain 2" in r["detail"] for r in report["results"])
+
+
+def test_a_safe_is_still_a_safe(anvil, artifacts):  # noqa: F811
+    w3 = anvil
+    ms = _deploy(w3, *artifacts["MultisigLike"])       # getThreshold() + getOwners()
+    assert Prober(w3).probe(ms.address).kind == "safe"
+
+
+# ---- a proxy that swaps its logic through setTarget()
+
+def test_set_target_proxy_is_upgradeable_by_its_owner(anvil, artifacts):  # noqa: F811
+    w3 = anvil
+    logic = _deploy(w3, *artifacts["Admin"])
+    proxy = _deploy(w3, *artifacts["TargetProxyLike"])
+    n = Prober(w3).probe(proxy.address)
+    assert n.kind == "contract" and n.implementation is None     # target() unset: nothing to swap yet
+    _send(w3, proxy.functions.setTarget(logic.address))
+    n = Prober(w3).probe(proxy.address)
+    assert (n.kind, n.implementation, n.proxy_admin, n.upgrade_fn) == ("proxy", logic.address, w3.eth.accounts[0], "setTarget(address)")
+    assert any("setTarget(address) replaces the logic contract" in x and "reverts from a stranger" in x for x in n.notes)
+    d = draft(w3, [proxy.address], "T")
+    [comp] = d["components"]
+    assert comp["upgradeable"] is True and comp["implementation"] == logic.address
+    [up] = [p for p in d["powers"] if p["kind"] == "UPGRADE"]
+    assert next(x["address"] for x in d["nodes"] if x["nodeId"] == up["controllerNodeId"]) == w3.eth.accounts[0]
+    report = Checker(w3).check(d)
+    assert report["summary"]["mismatch"] == 0 and report["summary"]["unverifiable"] == 0 and report["undisclosed"] == []
+    comp["upgradeable"] = False        # what a slot-only reader would have declared
+    assert any(r["status"] == "mismatch" and "upgradeable declared False, on-chain True" in r["detail"]
+               for r in Checker(w3).check(d)["results"])
+    p = Prober(w3)
+    p.probe(proxy.address)
+    p.prove()
+    assert any(pr.proven and pr.fn == "setTarget(address)" for pr in p.seen[proxy.address].proofs)
+
+
+def test_foundry_drift_test_pins_the_new_shapes(anvil, artifacts, tmp_path, capsys):  # noqa: F811
+    """`probe --foundry` pins a legacy multisig's required() and owners, and a setTarget proxy's target(): swapping the
+    logic contract fails the drift test by name."""
+    w3 = anvil
+    rpc = w3.provider.endpoint_uri
+    ms = _deploy(w3, *artifacts["LegacyMultisigLike"])
+    logic, logic2 = _deploy(w3, *artifacts["Admin"]), _deploy(w3, *artifacts["Admin"])
+    proxy = _deploy(w3, *artifacts["TargetProxyLike"])
+    _send(w3, proxy.functions.setTarget(logic.address))
+    _send(w3, proxy.functions.setTarget(logic.address))     # one more block, so the pinned block is not the last one
+    src = _generate(capsys, tmp_path, ["--rpc", rpc, proxy.address, ms.address])
+    assert '_uint(t, abi.encodeWithSignature("required()"), 2, "required()");' in src
+    assert f'_addr(t, abi.encodeWithSignature("target()"), {logic.address}, "target()");' in src
+    res = _forge(tmp_path, rpc)
+    assert {st for st, _ in res.values()} == {"Success"}, res
+    _send(w3, proxy.functions.setTarget(logic2.address))
+    res = _forge(tmp_path, rpc)
+    status, reason = res[_test_for(res, proxy.address)]
+    assert status == "Failure" and "target()" in reason
+    assert res[_test_for(res, ms.address)][0] == "Success"
+
+
+def test_set_target_gate_is_never_assumed_to_be_the_owner(anvil, artifacts):  # noqa: F811
+    w3 = anvil
+    logic = _deploy(w3, *artifacts["Admin"])
+    proxy = _deploy(w3, *artifacts["TargetProxyOtherGate"])
+    _send(w3, proxy.functions.seed(logic.address))
+    n = Prober(w3).probe(proxy.address)
+    assert n.kind == "proxy" and n.implementation == logic.address and n.proxy_admin is None
+    assert any("who may call it could not be read from state" in x for x in n.notes)
+    d = draft(w3, [proxy.address], "T")
+    assert [p["kind"] for p in d["powers"]] == ["OWNERSHIP"]          # the owner is declared; the swap is not pinned on it
+    report = Checker(w3).check(d)
+    [comp] = [r for r in report["results"] if r["record"] == "component"]
+    assert comp["status"] == "unverifiable" and "setTarget(address)" in comp["detail"]
+
+
+# ---- a UUPS upgrade, settled by simulation
+
+@pytest.fixture
+def uups(anvil, artifacts):  # noqa: F811
+    w3 = anvil
+    impl = _deploy(w3, *artifacts["UUPSImplLike"])
+    proxy = _deploy(w3, *artifacts["ERC1967ProxyLike"])
+    acct = w3.eth.accounts[0]
+    w3.eth.wait_for_transaction_receipt(w3.eth.send_transaction(
+        {"from": acct, "to": proxy.address, "data": "0x" + impl.address[2:].lower().rjust(64, "0")}))
+    via = w3.eth.contract(address=proxy.address, abi=artifacts["UUPSImplLike"][0])
+    _send(w3, via.functions.initialize())
+    assert via.functions.owner().call() == acct
+    return w3, via, impl
+
+
+def test_uups_upgrade_authority_is_settled_by_simulation(uups):
+    w3, proxy, impl = uups
+    n = Prober(w3).probe(proxy.address)
+    assert n.implementation == impl.address and n.proxy_admin is None      # no slot names the upgrader
+    d = draft(w3, [proxy.address], "T")
+    [comp] = d["components"]
+    [up] = [p for p in d["powers"] if p["kind"] == "UPGRADE"]
+    owner_node = next(x for x in d["nodes"] if x["address"] == w3.eth.accounts[0])
+    assert up["controllerNodeId"] == comp["adminNodeId"] == owner_node["nodeId"]
+    report = Checker(w3).check(d)
+    assert report["summary"]["mismatch"] == 0 and report["summary"]["unverifiable"] == 0 and report["undisclosed"] == []
+    by_id = {r["id"]: r for r in report["results"]}
+    assert "settled by simulation" in by_id[comp["componentId"]]["detail"]
+    assert "upgradeToAndCall succeeds from it and reverts from a stranger" in by_id[up["powerId"]]["detail"]
+
+
+def test_uups_wrong_controller_is_unverifiable_never_ok(uups):
+    """A simulated revert does not prove who holds the upgrade, so a wrong controller is not called a mismatch --
+    and it is never called ok."""
+    w3, proxy, _ = uups
+    d = draft(w3, [proxy.address], "T")
+    up = next(p for p in d["powers"] if p["kind"] == "UPGRADE")
+    d["nodes"].append({"nodeId": "eoa-other", "type": "EOA", "address": w3.eth.accounts[7]})
+    up["controllerNodeId"] = "eoa-other"
+    report = Checker(w3).check(d)
+    by_id = {r["id"]: r for r in report["results"]}
+    assert by_id[up["powerId"]]["status"] == "unverifiable"
+    assert "reverts from it as it does from a stranger" in by_id[up["powerId"]]["detail"]
+    assert by_id[d["components"][0]["componentId"]]["status"] == "unverifiable"
+
+
+def test_a_uups_disclosure_without_an_upgrade_power_reads_as_before(uups):
+    """A file drafted by 0.16.0 declares no UPGRADE power on a UUPS proxy. It must keep its old result: the component
+    unverifiable, nothing newly undisclosed."""
+    w3, proxy, _ = uups
+    d = draft(w3, [proxy.address], "T")
+    d["powers"] = [p for p in d["powers"] if p["kind"] != "UPGRADE"]
+    d["components"][0].pop("adminNodeId")
+    d["protocol"]["manifestHash"] = manifest_hash(d)
+    report = Checker(w3).check(d)
+    [comp] = [r for r in report["results"] if r["record"] == "component"]
+    assert comp["status"] == "unverifiable" and "(UUPS)" in comp["detail"]
+    assert report["undisclosed"] == [] and report["summary"]["mismatch"] == 0
+
+
+# ---- a role with no getter still has a name
+
+def test_role_names_come_from_the_verified_source_when_there_is_no_getter(anvil, artifacts, monkeypatch):  # noqa: F811
+    from ownerwatch import decode
+    w3 = anvil
+    rl = _deploy(w3, *artifacts["RoleLog"])
+    pause = Web3.keccak(text="PAUSE_ROLE")
+    _send(w3, rl.functions.grantRole(pause, w3.eth.accounts[3]))
+    # verified, but PAUSE_ROLE is a private constant: the ABI has no getter for it, the source has the string
+    monkeypatch.setattr(decode, "verified_abi", lambda chain, a: [{"type": "function", "name": "x", "inputs": [], "outputs": []}])
+    monkeypatch.setattr(decode, "verified_keccak_literals", lambda chain, a: ["PAUSE_ROLE", "Permit(address owner,uint256 value)"])
+    names = Prober(w3).role_names(rl.address)
+    assert names == {"0x" + bytes(pause).hex(): "PAUSE_ROLE"}        # an EIP-712 type string is not a role name
+    d = draft(w3, [rl.address], "T", **REPLAY)
+    assert "PAUSE_ROLE" in {p["role"] for p in d["powers"]}
+    assert Checker(w3, **REPLAY).check(d)["undisclosed"] == []
+
+
+def test_keccak_literals_are_read_from_source(monkeypatch):
+    from ownerwatch import decode
+
+    class R:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"sources": {"A.sol": {"content": 'bytes32 private constant PAUSE_ROLE = keccak256("PAUSE_ROLE");\n'
+                                                     'bytes32 constant X = keccak256(bytes("ASSET_PROTECTION_ROLE"));\n'
+                                                     'keccak256(abi.encode(a, b)); keccak256("");'}}}
+    monkeypatch.setattr(decode.requests, "get", lambda *a, **k: R())
+    decode._literal_cache.clear()
+    assert decode.verified_keccak_literals(1, "0x" + "11" * 20) == ["ASSET_PROTECTION_ROLE", "PAUSE_ROLE"]
+    decode._literal_cache.clear()

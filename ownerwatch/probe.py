@@ -106,6 +106,10 @@ OWNER_FNS = {"transferOwnership(address)": ["address"], "setOwner(address)": ["a
 # upgradeTo first: on zos/older transparent proxies it is a clean admin-only call, while upgradeToAndCall(impl, "") can
 # self-call and revert. UUPS proxies have only upgradeToAndCall, so they fall through to it (empty data makes no call).
 UPGRADE_FNS = {"upgradeTo(address)": ["address"], "upgradeToAndCall(address,bytes)": ["address", "bytes"]}
+# Proxies older than ERC-1967 that keep the logic contract in a plain variable and swap it with one call (Synthetix's
+# Proxy and its many copies): getter -> the function that replaces it. No storage slot names either.
+TARGET_PROXY_FNS = {"target()": "setTarget(address)"}
+MULTISIG_KINDS = ("safe", "legacy-multisig")    # threshold-of-owners wallets: a Safe, or the Gnosis MultiSigWallet before it
 SCHEDULE_FN = "schedule(address,uint256,bytes,bytes32,bytes32,uint256)"    # OpenZeppelin TimelockController
 MINT_FN_NAME = re.compile(r"^(mint|issue)", re.I)
 SIMPLE_ARG = re.compile(r"^(address|bool|string|bytes\d*|u?int\d*)$")
@@ -229,12 +233,13 @@ class Proof:
 @dataclass
 class Node:
     address: str
-    kind: str = "unknown"          # eoa | safe | timelock | legacy-timelock | proxy | contract
+    kind: str = "unknown"          # eoa | safe | legacy-multisig | timelock | legacy-timelock | proxy | contract
     code_size: int = 0
     implementation: str | None = None
     proxy_admin: str | None = None
     admin_factory: str | None = None    # set when the upgrade admin is stored in a proxy factory (adminOf)
     beacon: str | None = None
+    upgrade_fn: str | None = None       # non-ERC-1967 proxy: the call that swaps its logic contract, e.g. setTarget(address)
     diamond: bool = False               # EIP-2535 Diamond: upgradeable by replacing facets via diamondCut (no ERC-1967 slot)
     facet_count: int = 0                # number of facets on a Diamond
     facets: list[str] = field(default_factory=list)   # the Diamond's facet addresses (facetAddresses())
@@ -333,6 +338,11 @@ class Prober:
         r = self._eth_call({"to": addr, "data": _sel("hasRole(bytes32,address)") + role + _pad(who)})
         return bool(int.from_bytes(r, "big")) if r and len(r) == 32 else None
 
+    @staticmethod
+    def _ms(n: "Node") -> str:
+        """How a threshold wallet is named in notes: a Safe, or a (pre-Safe) multisig."""
+        return "Safe" if n.kind == "safe" else "multisig"
+
     def _supports_access_control(self, addr: str) -> bool:
         return self._has_role(addr, ROLES["DEFAULT_ADMIN_ROLE"], ZERO) is not None
 
@@ -397,10 +407,10 @@ class Prober:
                 c = self.seen.get(who) or self.probe(who)   # a holder found by enumeration or a candidate
                 if c.kind == "eoa":
                     note = f"{role} held by EOA {who}" + (": this address alone can queue any change on this timelock" if proposer else "")
-                elif c.kind == "safe" and c.safe_threshold == 1:
-                    note = f"{role} held by 1-of-N Safe {who}"
-                elif core and c.kind == "safe" and not self._timelocked(c):
-                    note = (f"{role} held by {c.safe_threshold}-of-{len(c.safe_owners)} Safe {who} with no timelock: "
+                elif c.kind in MULTISIG_KINDS and c.safe_threshold == 1:
+                    note = f"{role} held by 1-of-N {self._ms(c)} {who}"
+                elif core and c.kind in MULTISIG_KINDS and not self._timelocked(c):
+                    note = (f"{role} held by {c.safe_threshold}-of-{len(c.safe_owners)} {self._ms(c)} {who} with no timelock: "
                             "it takes effect immediately")
                     if upgrade_delay:
                         note += f", while upgrades wait {_dur(upgrade_delay)}"
@@ -429,27 +439,37 @@ class Prober:
             n.notes = keep
 
     def role_names(self, addr: str) -> dict[str, str]:
-        """Map role hashes to names by calling every zero-argument bytes32 getter
-        in the contract's verified ABI (or its implementation's): MINTER_ROLE(), etc."""
-        from .decode import implementation_of, verified_abi
+        """Map role hashes to names: every zero-argument bytes32 getter in the contract's verified ABI (or its
+        implementation's) -- MINTER_ROLE() and the like -- then, for roles declared without a getter (a private or
+        internal constant), every string the verified source hashes with keccak256("...")."""
+        from .decode import implementation_of, verified_abi, verified_keccak_literals
         addr = Web3.to_checksum_address(addr)
         abi: list = []
+        literals: list[str] = []
         try:
             chain_id = self.w3.eth.chain_id
-            impl = implementation_of(self.w3, addr)
+            # the logic contract as the probe found it (ZeppelinOS slots and setTarget-style proxies included)
+            seen = self.seen.get(addr)
+            impl = (seen.implementation if seen else None) or self._slots_addr(addr, IMPL_SLOT, *LEGACY_IMPL_SLOTS) \
+                or implementation_of(self.w3, addr)
             for a in (addr, impl):      # a verified proxy's own ABI says nothing about the roles behind it
                 if a:
-                    abi += verified_abi(chain_id, a) or []
+                    one = verified_abi(chain_id, a)
+                    if one:     # verified: its source is there to read as well
+                        abi += one
+                        literals += verified_keccak_literals(chain_id, a)
         except Exception:  # noqa: BLE001
             pass
+        # hashed here, so the name is right by construction; only identifier-like strings, not EIP-712 type strings
+        names = {"0x" + bytes(Web3.keccak(text=x)).hex(): x for x in literals if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", x)}
         getters = sorted({f["name"] for f in abi if f.get("type") == "function" and not f.get("inputs")
                           and len(f.get("outputs") or []) == 1 and f["outputs"][0]["type"] == "bytes32"
                           and f.get("stateMutability") in ("view", "pure")})
-        if not getters:
-            return {}
-        results = self._batch_calls([(addr, _sel(f"{g}()")) for g in getters])
-        # a getter returning zero is an unset value like merkleRoot(), not a name for DEFAULT_ADMIN_ROLE
-        return {"0x" + r.hex(): g for g, r in zip(getters, results) if r and len(r) == 32 and any(r)}
+        if getters:
+            results = self._batch_calls([(addr, _sel(f"{g}()")) for g in getters])
+            # a getter returning zero is an unset value like merkleRoot(), not a name for DEFAULT_ADMIN_ROLE
+            names.update({"0x" + r.hex(): g for g, r in zip(getters, results) if r and len(r) == 32 and any(r)})
+        return names
 
     def creation_block(self, addr: str) -> int:
         """Block the contract was deployed in: from Sourcify's verified deployment
@@ -772,7 +792,7 @@ class Prober:
             cands = set(candidates) | set(self.seen)
             for _ in range(3):   # holders found in one pass can lead to more: a Safe's signers often hold roles too
                 for n in list(self.seen.values()):
-                    if n.kind == "safe":
+                    if n.kind in MULTISIG_KINDS:
                         cands |= set(n.safe_owners)
                 cands -= tested
                 if not cands:
@@ -784,7 +804,7 @@ class Prober:
                     if res and res[0] and all(h != c for h, _ in m.am_roles.get(r, [])):
                         m.am_roles.setdefault(r, []).append((c, res[1]))
                         holder = self.seen.get(c) or self.probe(c)
-                        if holder.kind == "safe":
+                        if holder.kind in MULTISIG_KINDS:
                             cands |= set(holder.safe_owners)
             self._am_findings(m)
 
@@ -837,10 +857,10 @@ class Prober:
                 c = self.seen.get(who) or self.probe(who)
                 if c.kind == "eoa":
                     holder = f"EOA {who}"
-                elif c.kind == "safe" and c.safe_threshold == 1:
-                    holder = f"1-of-N Safe {who}"
-                elif c.kind == "safe" and r == 0:
-                    holder = f"{c.safe_threshold}-of-{len(c.safe_owners)} Safe {who}"
+                elif c.kind in MULTISIG_KINDS and c.safe_threshold == 1:
+                    holder = f"1-of-N {self._ms(c)} {who}"
+                elif c.kind in MULTISIG_KINDS and r == 0:
+                    holder = f"{c.safe_threshold}-of-{len(c.safe_owners)} {self._ms(c)} {who}"
                 else:
                     continue
                 wait = f"only {_dur(delay)} execution delay" if delay else "no execution delay"
@@ -860,7 +880,7 @@ class Prober:
         is, within a few hops. Aave's PoolAddressesProvider is owned by an executor that the PayloadsController owns."""
         if n.kind in ("timelock", "legacy-timelock", "aragon-app"):   # an Aragon app acts only through DAO votes
             return True
-        if hops == 0 or n.kind in ("eoa", "safe"):
+        if hops == 0 or n.kind in ("eoa", *MULTISIG_KINDS):
             return False
         ctls = {a for a in (n.proxy_admin, n.owner, n.admin, n.dao, n.emergency, *n.wards) if a and a != n.address}
         if not ctls:   # an AccessControl contract with no owner: whoever holds DEFAULT_ADMIN_ROLE controls it
@@ -880,10 +900,10 @@ class Prober:
         return _sel(sig) in self._code(n.address) + self._code(n.implementation) + self._code(n.clone_of)
 
     def _leaf(self, addr: str | None) -> Node | None:
-        """A holder worth a proof: an EOA or a Safe already seen. A controller that is itself a contract is a path to
+        """A holder worth a proof: an EOA or a multisig already seen. A controller that is itself a contract is a path to
         walk, not a leaf, so its own owner or role findings are proven on its node, not here."""
         n = self.seen.get(addr) if addr else None
-        return n if n is not None and n.kind in ("eoa", "safe") else None
+        return n if n is not None and n.kind in ("eoa", *MULTISIG_KINDS) else None
 
     def _dummy(self, ty: str):
         """A safe dummy for a simple ABI type, or None when it cannot be guessed (tuples, arrays, fixed point)."""
@@ -977,6 +997,9 @@ class Prober:
         if n.diamond:
             self._prove_diamond_cut(n, holder.address)
             return
+        if n.upgrade_fn:      # a setTarget-style proxy: one address argument, the new logic contract
+            self._attempt(n, n.upgrade_fn, "upgrade admin", holder.address, ["address"], [DUMMY_ADDR])
+            return
         role = "upgrade admin" if holder.address == n.proxy_admin else "UUPS upgrade via owner()"
         fn = next((f for f in UPGRADE_FNS if self._present(n, f)), None)
         if fn is None:
@@ -1054,6 +1077,30 @@ class Prober:
                 self._prove_proposer(n)
 
     # ---- probe ----
+    def _target_proxy(self, n: Node, code: bytes) -> None:
+        """A proxy that keeps its logic contract in a variable and swaps it with one call -- target()/setTarget(address),
+        Synthetix's Proxy and its copies. No ERC-1967 slot names the logic contract or who may replace it, so read from
+        slots alone it is a fixed, owned contract: a false "not upgradeable". Both selectors have to be in the code and
+        target() has to name a contract. Who holds the swap is not assumed: it is owner() only if a simulated swap
+        succeeds from the owner and reverts from a stranger; otherwise the proxy is reported upgradeable with its
+        authority unread, as a UUPS proxy is."""
+        for getter, setter in TARGET_PROXY_FNS.items():
+            if _sel(getter) not in code or _sel(setter) not in code:
+                continue
+            target = self._addr(n.address, getter)
+            if not target or target == n.address or len(self._code(target)) == 0:
+                continue
+            n.kind, n.implementation, n.upgrade_fn = "proxy", target, setter
+            data = _sel(setter) + _pad(DUMMY_ADDR)
+            if (n.owner and self._try_call({"from": n.owner, "to": n.address, "data": data}) is not None
+                    and self._try_call({"from": STRANGER, "to": n.address, "data": data}) is None):
+                n.proxy_admin = n.owner
+            n.notes.append(f"non-standard proxy: {setter} replaces the logic contract {getter} names ({target}), an upgrade "
+                           "path no ERC-1967 slot shows; "
+                           + (f"the call succeeds from owner() {n.owner} and reverts from a stranger" if n.proxy_admin
+                              else "who may call it could not be read from state"))
+            return
+
     def _has_timelock_functions(self, address: str, code: bytes, implementation: str | None) -> bool:
         """Whether a contract with a delay getter can actually queue things: known timelock selectors in its code
         or its implementation's, or queue/schedule/propose functions in its verified ABI."""
@@ -1154,6 +1201,21 @@ class Prober:
                 n.notes.append(f"{thr}-of-{count} Safe: fewer than half the owners are needed")
             elif thr * 2 == count:
                 n.notes.append(f"{thr}-of-{count} Safe: half the owners are enough")
+        elif thr is None and 0 < count <= (len(owners) - 64) // 32 and int.from_bytes(owners[:32], "big") == 32:
+            # Gnosis MultiSigWallet, the wallet before the Safe (many older tokens still sit behind one): required() of
+            # getOwners(). Read as a plain contract its threshold is invisible, and a 1-of-N looks like any other owner.
+            req = self._uint(address, "required()")
+            if req is not None and 0 < req <= count:
+                n.kind = "legacy-multisig"
+                n.safe_threshold = req
+                n.safe_owners = [Web3.to_checksum_address("0x" + owners[64 + 32 * i + 12: 64 + 32 * i + 32].hex())
+                                 for i in range(count)]
+                if req == 1:
+                    n.notes.append("1-of-N multisig: a single owner can act")
+                elif req * 2 < count:
+                    n.notes.append(f"{req}-of-{count} multisig: fewer than half the owners are needed")
+                elif req * 2 == count:
+                    n.notes.append(f"{req}-of-{count} multisig: half the owners are enough")
         d = self._uint(address, "getMinDelay()")      # OpenZeppelin TimelockController
         if d is None:
             for getter in ("getDelay()", "minDelay()"):     # Aave executors and similar; Solady Timelock
@@ -1191,6 +1253,8 @@ class Prober:
                 n.authority = auth_
         n.owner = self._addr(address, "owner()")
         n.pending_owner = self._addr(address, "pendingOwner()")
+        if n.kind == "contract":
+            self._target_proxy(n, code)
         if n.kind in ("proxy", "contract") and not n.implementation and not n.beacon:
             facets = self._diamond_facets(address)
             if facets:
@@ -1272,9 +1336,9 @@ class Prober:
                     n.notes.append(f"{what} is an EOA {ctl}" + (f" (EIP-7702 delegated to {c.delegate})" if c.delegate else "")
                                    + (": no multisig on-chain" if n.kind in ("timelock", "legacy-timelock")
                                       else ": no timelock or multisig on-chain"))
-                elif c.kind == "safe" and c.safe_threshold == 1:
-                    n.notes.append(f"{what} is a 1-of-N Safe {ctl}")
-                elif c.kind in ("safe", "contract", "proxy") and n.kind in ("proxy", "contract") and not self._timelocked(c):
+                elif c.kind in MULTISIG_KINDS and c.safe_threshold == 1:
+                    n.notes.append(f"{what} is a 1-of-N {self._ms(c)} {ctl}")
+                elif c.kind in (*MULTISIG_KINDS, "contract", "proxy") and n.kind in ("proxy", "contract") and not self._timelocked(c):
                     if roles == ["owner()"] and n.proxy_admin and n.proxy_admin != ctl:
                         n.notes.append(f"owner() is {ctl} with no timelock: owner-level settings change immediately "
                                        f"(upgrades are separate, via {n.proxy_admin})")
@@ -1291,8 +1355,8 @@ class Prober:
                     c = self.probe(a)
                     if c.kind == "eoa":
                         n.notes.append(f"{label} is an EOA {a}" + (f" (EIP-7702 delegated to {c.delegate})" if c.delegate else ""))
-                    elif c.kind == "safe" and c.safe_threshold == 1:
-                        n.notes.append(f"{label} is a 1-of-N Safe {a}")
+                    elif c.kind in MULTISIG_KINDS and c.safe_threshold == 1:
+                        n.notes.append(f"{label} is a 1-of-N {self._ms(c)} {a}")
         return n
 
 
@@ -1323,8 +1387,10 @@ def describe(n: Node) -> str:
         bits.append(f"7702-delegate={n.delegate}")
     for label, a in n.named.items():
         bits.append(f"{label.split(' ')[0]}={a}")
+    if n.upgrade_fn:
+        bits.append(f"upgradeVia={n.upgrade_fn}")
     if n.safe_threshold is not None:
-        bits.append(f"safe {n.safe_threshold}-of-{len(n.safe_owners)}")
+        bits.append(f"{'safe' if n.kind == 'safe' else 'multisig'} {n.safe_threshold}-of-{len(n.safe_owners)}")
     if n.safe_modules:
         bits.append(f"modules={','.join(n.safe_modules)}")
     if n.delay is not None:
@@ -1352,7 +1418,8 @@ def suggest_config(prober: Prober, rpc_url: str, chain_name: str, safe_chain: st
     for n in prober.seen.values():
         if n.kind == "eoa":
             continue
-        what = {"safe": "Safe", "timelock": "Timelock", "legacy-timelock": "Timelock", "proxy": "Proxy"}.get(n.kind, "Contract")
+        what = {"safe": "Safe", "legacy-multisig": "Multisig", "timelock": "Timelock", "legacy-timelock": "Timelock",
+                "proxy": "Proxy"}.get(n.kind, "Contract")
         contracts.append({"address": n.address, "label": f"{label} {what}"})
         if n.kind == "safe" and safe_chain:
             safes.append({"address": n.address, "label": f"{label} Safe", "chain": safe_chain})

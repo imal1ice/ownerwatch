@@ -4,21 +4,28 @@ ERC-8241 standardises what a protocol declares about who controls it, and says p
 "disclosure, not truth": independent verification is still needed. This module is that verification for the
 parts chain state can settle. `check` reads every declared component, node and power at one pinned block and
 labels each record ok, mismatch or unverifiable; it then lists the control it observes on the declared
-components that no power declares (completeness, scoped to the declared components). `draft` writes a starting
-disclosure from chain state. The JSON form of the records is documented in docs/erc-8241.md.
+components that no power declares (completeness, scoped to the declared components), and names each timelock the
+disclosure leans on without declaring it as a component, since who can schedule, execute and cancel on it is then
+outside that completeness. `draft` writes a starting disclosure from chain state, timelocks included as components.
+The JSON form of the records is documented in docs/erc-8241.md.
 """
 from __future__ import annotations
 
 import json
 
+from eth_abi import encode as abi_encode
 from web3 import Web3
 
-from .probe import AM_PUBLIC_ROLE, AM_ROLE_PREFIX, ROLES, Prober
+from .probe import (AM_PUBLIC_ROLE, AM_ROLE_PREFIX, DIAMONDCUT_SELECTOR, DUMMY_ADDR, MULTISIG_KINDS, ROLES, STRANGER, UPGRADE_FNS,
+                    ZERO, Prober, _sel, _word_addr)
 
-NODE_TYPES = {"eoa": "EOA", "safe": "MULTISIG", "timelock": "TIMELOCK", "legacy-timelock": "TIMELOCK",
+NODE_TYPES = {"eoa": "EOA", "safe": "MULTISIG", "legacy-multisig": "MULTISIG", "timelock": "TIMELOCK", "legacy-timelock": "TIMELOCK",
               "proxy": "CONTRACT", "contract": "CONTRACT", "aragon-app": "CONTRACT", "access-manager": "CONTRACT"}
+TIMELOCK_KINDS = ("timelock", "legacy-timelock")
 # PowerKinds chain state can settle. Anything else is reported as unverifiable, never as ok.
 VERIFIABLE = {"UPGRADE", "OWNERSHIP", "ROLE"}
+DIAMOND_CUT = ("diamondCut((address,uint8,bytes4[])[],address,bytes)", ["(address,uint8,bytes4[])[]", "address", "bytes"])
+MAX_SIM_CANDIDATES = 25     # addresses a draft tries the upgrade from on a UUPS proxy: its owner and its role holders
 
 
 def manifest_hash(d: dict) -> str:
@@ -44,6 +51,68 @@ class Checker:
         # among addresses someone already named
         self.roles_from_logs, self.logs_w3, self.from_block = roles_from_logs, logs_w3, from_block
         self._names: dict[str, dict[str, str]] = {}
+        self._sims: dict[tuple[str, str], tuple[bool, str]] = {}
+
+    @staticmethod
+    def _owner(t) -> str | None:
+        """Who holds a contract outright: owner(), or admin() on a Compound-style timelock, which has no owner() and
+        gives its admin every call it has (queue, execute, cancel)."""
+        return t.owner or (t.admin if t.kind == "legacy-timelock" else None)
+
+    @staticmethod
+    def _unnamed(t) -> bool:
+        """Upgradeable, with the authority in code no slot names: a UUPS proxy, a Diamond with no owner(), or a
+        setTarget-style proxy whose swap is not held by its owner."""
+        return bool(t.implementation or t.beacon or t.diamond) and not t.proxy_admin
+
+    @staticmethod
+    def _unnamed_why(t, record: str) -> str:
+        if record == "component":
+            if t.diamond:
+                return "upgradeable (EIP-2535 Diamond), but its diamondCut gate is not readable from state"
+            if t.upgrade_fn:
+                return f"upgradeable through {t.upgrade_fn}, but who may call it is not readable from state"
+            return "upgradeable, but its upgrade authority is not readable from state (UUPS)"
+        if t.diamond:
+            return "diamondCut gate is in the facet code (EIP-2535 Diamond), which no slot names"
+        if t.upgrade_fn:
+            return f"who may call {t.upgrade_fn} is in the proxy's code, which no slot names"
+        return "upgrade authority is in the implementation's code (UUPS), which no slot names"
+
+    def upgrade_sim(self, t, ctl: str) -> tuple[bool, str]:
+        """Settle by simulation what no slot names. A no-op upgrade -- to the current implementation, or an empty
+        diamondCut on a Diamond -- is run as an eth_call at the pinned block from `ctl` and from a stranger. `ctl`
+        holds the upgrade only when the call succeeds from it and reverts from the stranger; anything else says why
+        not, and is never read as proof. eth_call only: nothing is sent."""
+        key = (t.address, ctl)
+        if key in self._sims:
+            return self._sims[key]
+        p = self.prober
+        if t.diamond:
+            fa = p._call_args(t.address, "facetAddress(bytes4)", DIAMONDCUT_SELECTOR + bytes(28))
+            fn, types, values = (*DIAMOND_CUT, [[], ZERO, b""]) if fa and _word_addr(fa) not in (None, ZERO) else (None, [], [])
+        elif t.upgrade_fn:      # a setTarget-style proxy: one address argument, the new logic contract
+            fn, types, values = t.upgrade_fn, ["address"], [DUMMY_ADDR]
+        else:
+            fn = next((f for f in UPGRADE_FNS if p._present(t, f)), None)
+            types = UPGRADE_FNS.get(fn, [])
+            values = [t.implementation, b""][:len(types)]
+        if fn is None or (not t.diamond and not t.implementation):
+            self._sims[key] = (False, "no upgrade function in the code to simulate")
+            return self._sims[key]
+        name, data = fn.split("(")[0], _sel(fn) + abi_encode(types, values)
+        ok_ctl = p._try_call({"from": ctl, "to": t.address, "data": data}) is not None
+        ok_stranger = p._try_call({"from": STRANGER, "to": t.address, "data": data}) is not None
+        if ok_ctl and not ok_stranger:
+            res = (True, f"{name} succeeds from it and reverts from a stranger (simulated at block {self.block})")
+        elif ok_ctl:
+            res = (False, f"{name} succeeds from a stranger too, so the caller is not the gate")
+        elif ok_stranger:
+            res = (False, f"{name} reverts from it but not from a stranger")
+        else:
+            res = (False, f"{name} reverts from it as it does from a stranger: it does not hold the upgrade, or state gates it")
+        self._sims[key] = res
+        return res
 
     def _role_names(self, addr: str) -> dict[str, str]:
         """Role name -> hash for one contract: the common roles, plus the contract's own bytes32 getters
@@ -119,7 +188,7 @@ class Checker:
             return
         c = self._node(ctl_addr)
         if "threshold" in power or "controllerCount" in power:
-            if c.kind != "safe":
+            if c.kind not in MULTISIG_KINDS:
                 self._add("power", pid, "mismatch", f"declares a threshold, but the controller is {NODE_TYPES.get(c.kind, c.kind)}",
                           power.get("threshold"), None)
             else:
@@ -127,7 +196,7 @@ class Checker:
                     if key in power and power[key] != obs:
                         self._add("power", pid, "mismatch", f"{key} declared {power[key]}, on-chain {obs}", power[key], obs)
         if "delay" in power:
-            obs = c.delay if c.kind in ("timelock", "legacy-timelock") else 0
+            obs = c.delay if c.kind in TIMELOCK_KINDS else 0
             if power["delay"] != obs:
                 self._add("power", pid, "mismatch", f"delay declared {power['delay']}s, on-chain {obs}s", power["delay"], obs)
 
@@ -153,8 +222,8 @@ class Checker:
             problems = []
             if n.get("type") and n["type"].upper() not in (t_obs, "GOVERNOR" if t_obs == "CONTRACT" else t_obs):
                 problems.append(f"declared {n['type']}, on-chain {t_obs}")
-            observed = {"threshold": obs.safe_threshold, "controllerCount": len(obs.safe_owners) if obs.kind == "safe" else None,
-                        "delay": obs.delay if obs.kind in ("timelock", "legacy-timelock") else None}
+            observed = {"threshold": obs.safe_threshold, "controllerCount": len(obs.safe_owners) if obs.kind in MULTISIG_KINDS else None,
+                        "delay": obs.delay if obs.kind in TIMELOCK_KINDS else None}
             for key, val in observed.items():
                 if key in n and n[key] != val:
                     problems.append(f"{key} declared {n[key]}, on-chain {val}")
@@ -176,17 +245,22 @@ class Checker:
                 problems.append(f"implementation declared {c['implementation']}, on-chain {obs.implementation}")
             if c.get("adminNodeId") and upgradeable and obs.proxy_admin and bound(c["adminNodeId"]) != obs.proxy_admin:
                 problems.append(f"admin declared {c['adminNodeId']} ({bound(c['adminNodeId'])}), on-chain upgrade admin {obs.proxy_admin}")
-            # a UUPS proxy (or a Diamond's diamondCut) keeps its upgrade authority in code, which no slot names
-            unnamed = upgradeable and not obs.proxy_admin
-            unnamed_msg = ("upgradeable (EIP-2535 Diamond), but its diamondCut gate is not readable from state" if obs.diamond
-                           else "upgradeable, but its upgrade authority is not readable from state (UUPS)")
-            self._add("component", cid, "mismatch" if problems else ("unverifiable" if unnamed else "ok"),
-                      "; ".join(problems) or (unnamed_msg if unnamed else "address, upgradeability and admin match"),
+            # a UUPS proxy (or a Diamond's diamondCut) keeps its upgrade authority in code, which no slot names: it is
+            # settled only by simulating the upgrade from a controller the disclosure declares
+            unnamed = self._unnamed(obs)
+            simulated = unnamed and any(self.upgrade_sim(obs, bound(p.get("controllerNodeId")))[0] for p in d.get("powers", [])
+                                        if p.get("kind", "").upper() == "UPGRADE" and p.get("target") == cid
+                                        and p.get("enabled") is not False and bound(p.get("controllerNodeId")))
+            unnamed_msg = self._unnamed_why(obs, "component")
+            ok_msg = ("address, upgradeability and implementation match; the upgrade authority is in code and was settled by simulation"
+                      if simulated else "address, upgradeability and admin match")
+            self._add("component", cid, "mismatch" if problems else ("unverifiable" if unnamed and not simulated else "ok"),
+                      "; ".join(problems) or (unnamed_msg if unnamed and not simulated else ok_msg),
                       {k: c.get(k) for k in ("upgradeable", "implementation", "adminNodeId")},
                       {"upgradeable": upgradeable, "implementation": obs.implementation, "upgradeAdmin": obs.proxy_admin})
 
         candidates = sorted({a for a in [bound(n) for n in nodes] if a}
-                            | {x for c in comps.values() for x in (self._node(_a(c["address"])).owner,
+                            | {x for c in comps.values() for x in (self._owner(self._node(_a(c["address"]))),
                                                                     self._node(_a(c["address"])).proxy_admin) if x})
         for a in candidates:
             self._node(a)
@@ -210,15 +284,21 @@ class Checker:
                 continue
             if kind == "UPGRADE":
                 upgradeable = bool(target.implementation or target.beacon or target.diamond)
-                if upgradeable and not target.proxy_admin:
-                    self._add("power", pid, "unverifiable",
-                              "diamondCut gate is in the facet code (EIP-2535 Diamond), which no slot names" if target.diamond
-                              else "upgrade authority is in the implementation's code (UUPS), which no slot names")
+                if self._unnamed(target):
+                    proven, why = self.upgrade_sim(target, ctl)
+                    if not proven:
+                        self._add("power", pid, "unverifiable", f"{self._unnamed_why(target, 'power')}; simulated from {ctl}: {why}")
+                        continue
+                    declared_keys.add(("UPGRADE", target.address, None, ctl))
+                    n_before = len(self.results)
+                    self._params(p, ctl, pid)
+                    if len(self.results) == n_before:
+                        self._add("power", pid, "ok", f"UPGRADE over {p['target']} held by {p.get('controllerNodeId')}: {why}", ctl, ctl)
                     continue
                 obs, key = target.proxy_admin, ("UPGRADE", target.address, None)
                 ok = ctl == obs if upgradeable else False
             elif kind == "OWNERSHIP":
-                obs, key = target.owner, ("OWNERSHIP", target.address, None)
+                obs, key = self._owner(target), ("OWNERSHIP", target.address, None)
                 ok = ctl == obs
             else:
                 role = p.get("role") or "DEFAULT_ADMIN_ROLE"
@@ -257,7 +337,7 @@ class Checker:
                           if kind in ("OWNER_OF", "UPGRADE_ADMIN_OF") else f"{kind or 'no kind'} is not settled by chain state")
                 continue
             t = self._node(dst)
-            obs = t.owner if kind == "OWNER_OF" else t.proxy_admin
+            obs = self._owner(t) if kind == "OWNER_OF" else t.proxy_admin
             self._add("edge", eid, "ok" if obs == src else "mismatch",
                       f"{e['from']} {kind} {e['to']}" + ("" if obs == src else f": on-chain {obs}"), src, obs)
 
@@ -267,8 +347,8 @@ class Checker:
             seen = []
             if t.implementation or t.beacon or t.diamond:
                 seen.append(("UPGRADE", None, t.proxy_admin))
-            if t.owner:
-                seen.append(("OWNERSHIP", None, t.owner))
+            if self._owner(t):
+                seen.append(("OWNERSHIP", None, self._owner(t)))
             for h, holders in self.observed_roles(t).items():
                 seen += [("ROLE", h, x) for x in holders]
             for rid, holders in self.observed_am_roles(t).items():
@@ -276,12 +356,34 @@ class Checker:
             for kind, role, holder in seen:
                 if holder and (kind, t.address, role, holder) not in declared_keys:
                     undisclosed.append({"component": cid, "kind": kind, "role": self._role_label(t.address, role) if role else None,
-                                        "holder": holder, "holderType": NODE_TYPES.get(self._node(holder).kind, "?")})
+                                        "holder": holder,
+                                        "holderType": "ANYONE" if holder == ZERO else NODE_TYPES.get(self._node(holder).kind, "?")})
+        # A timelock the disclosure leans on but does not declare as a component: its delay is checked on the node, yet
+        # who can schedule, execute and cancel on it is outside the completeness above. The file can check clean while one
+        # key holds all three, so each such timelock is named here with what the chain shows on it.
+        out_of_scope = []
+        comp_addrs = {_a(c["address"]) for c in comps.values()}
+        for nid, n in nodes.items():
+            addr = bound(nid)
+            if not addr or addr in comp_addrs:
+                continue
+            t = self._node(addr)
+            if t.kind not in TIMELOCK_KINDS:
+                continue
+            holders = [{"role": self._role_label(t.address, h), "holder": x, "holderType": "ANYONE" if x == ZERO else NODE_TYPES.get(self._node(x).kind, "?")}
+                       for h, hs in self.observed_roles(t).items() for x in hs]
+            if self._owner(t):
+                holders.append({"role": "admin()" if t.kind == "legacy-timelock" else "owner()", "holder": self._owner(t),
+                                "holderType": NODE_TYPES.get(self._node(self._owner(t)).kind, "?")})
+            out_of_scope.append({"node": nid, "address": addr, "type": "TIMELOCK", "delay": t.delay, "observed": holders,
+                                 "complete": bool(self.roles_from_logs) or not self.prober._supports_access_control(addr)})
         block = self.w3.eth.get_block(self.block)
         summary = {s: sum(1 for r in self.results if r["status"] == s) for s in ("ok", "mismatch", "unverifiable")}
         summary["undisclosed"] = len(undisclosed)
+        summary["outOfScope"] = len(out_of_scope)
         return {"block": self.block, "blockHash": "0x" + bytes(block["hash"]).hex(), "chainId": self.w3.eth.chain_id,
                 "nonce": d.get("nonce"), "summary": summary, "results": self.results, "undisclosed": undisclosed,
+                "outOfScope": out_of_scope,
                 "scope": ("completeness is checked over the declared components only, for upgrade admins, owner() and every "
                           "AccessControl role holder replayed from RoleGranted/RoleRevoked logs up to the pinned block"
                           if self.roles_from_logs else
@@ -291,8 +393,12 @@ class Checker:
 
 
 def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, roles_from_logs: bool = False,
-          logs_w3: Web3 | None = None, from_block: int | None = None) -> dict:
-    """A starting disclosure from chain state: one component per address, one node per controller, the powers seen."""
+          logs_w3: Web3 | None = None, from_block: int | None = None, expand_timelocks: bool = True) -> dict:
+    """A starting disclosure from chain state: one component per address, one node per controller, the powers seen.
+
+    A timelock that controls a component becomes a component itself (unless expand_timelocks is off), with whoever
+    can schedule, execute and cancel on it declared as powers. Left as a bare node, a timelock shows its delay and
+    nothing else: the disclosure would check clean while a single key held every role on it."""
     ck = Checker(w3, block, roles_from_logs, logs_w3, from_block)
     p = ck.prober
     roots = [p.probe(a) for a in addresses]
@@ -300,17 +406,21 @@ def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, r
     nodes, comps, powers = {}, [], []
 
     def nid(addr: str) -> str:
-        n = p.seen[addr]
+        if addr == ZERO:    # a role granted to the zero address is open to every caller (an open EXECUTOR_ROLE)
+            nodes.setdefault("anyone", {"nodeId": "anyone", "type": "EOA", "address": ZERO,
+                                        "description": "the zero address: a role granted to it is open to every caller"})
+            return "anyone"
+        n = p.seen.get(addr) or p.probe(addr)
         key = f"{NODE_TYPES.get(n.kind, 'CONTRACT').lower()}-{addr[2:].lower()}"   # whole address: vanity prefixes collide
         if key not in nodes:
             nodes[key] = {"nodeId": key, "type": NODE_TYPES.get(n.kind, "CONTRACT"), "address": addr}
-            if n.kind == "safe":
+            if n.kind in MULTISIG_KINDS:
                 nodes[key].update(threshold=n.safe_threshold, controllerCount=len(n.safe_owners))
-            if n.kind in ("timelock", "legacy-timelock"):
+            if n.kind in TIMELOCK_KINDS:
                 nodes[key]["delay"] = n.delay
         return key
 
-    for r in roots:
+    def add_component(r) -> None:
         cid = f"component-{r.address[2:].lower()}"
         up = bool(r.implementation or r.beacon or r.diamond)
         comp = {"componentId": cid, "address": r.address, "nodeId": nid(r.address), "type": "contract", "upgradeable": up}
@@ -320,13 +430,16 @@ def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, r
             comp["adminNodeId"] = nid(r.proxy_admin)
             powers.append({"powerId": f"upgrade-{cid}", "kind": "UPGRADE", "enabled": True, "target": cid,
                            "controllerNodeId": nid(r.proxy_admin)})
-        if r.owner:
+        owner = ck._owner(r)
+        if owner:
             powers.append({"powerId": f"ownership-{cid}", "kind": "OWNERSHIP", "enabled": True, "target": cid,
-                           "controllerNodeId": nid(r.owner)})
+                           "controllerNodeId": nid(owner)})
+        # everyone the chain names on this contract: tried below as the upgrader when no slot names one
+        holders_seen: list[str] = [x for x in (owner, r.admin, *r.wards) if x and x != r.address]
         for rh, holders in ck.observed_roles(r).items():
             role = ck._role_label(r.address, rh)
             for h in holders:
-                p.seen.get(h) or p.probe(h)
+                holders_seen.append(h)
                 # the hash travels with the name, so the check does not depend on a verified ABI being reachable later
                 powers.append({"powerId": f"{role.lower()[:24]}-{cid}-{h[2:].lower()}", "kind": "ROLE", "role": role, "roleHash": rh,
                                "enabled": True, "target": cid, "controllerNodeId": nid(h)})
@@ -335,27 +448,58 @@ def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, r
                 p.seen.get(h) or p.probe(h)
                 powers.append({"powerId": f"{AM_ROLE_PREFIX}{rid}-{cid}-{h[2:].lower()}", "kind": "ROLE", "role": f"{AM_ROLE_PREFIX}{rid}",
                                "enabled": True, "target": cid, "controllerNodeId": nid(h)})
+        if ck._unnamed(r):
+            # UUPS (or a Diamond with no owner()): no slot names who upgrades, so try it from the owner and every role
+            # holder, and declare the ones a simulated upgrade succeeds from
+            proven = [h for h in dict.fromkeys(holders_seen[:MAX_SIM_CANDIDATES]) if h != ZERO and ck.upgrade_sim(r, h)[0]]
+            for h in proven:
+                powers.append({"powerId": f"upgrade-{cid}" if len(proven) == 1 else f"upgrade-{cid}-{h[2:].lower()}",
+                               "kind": "UPGRADE", "enabled": True, "target": cid, "controllerNodeId": nid(h)})
+            if len(proven) == 1:
+                comp["adminNodeId"] = nid(proven[0])
         comps.append(comp)
+
+    for r in roots:
+        add_component(r)
     # the chain above the direct controllers, as edges: who owns or upgrades each controller, up to a few hops
-    edges, frontier = [], [n["address"] for n in nodes.values()]
-    for _ in range(4):
-        nxt = []
-        for addr in frontier:
-            n = p.seen.get(addr) or p.probe(addr)
-            for kind, ctl in (("OWNER_OF", n.owner), ("UPGRADE_ADMIN_OF", n.proxy_admin if (n.implementation or n.beacon or n.diamond) else None)):
-                if not ctl or ctl == addr:
+    edges, walked = [], set()
+
+    def walk(frontier: list[str]) -> None:
+        for _ in range(4):
+            nxt = []
+            for addr in frontier:
+                if addr in walked or addr == ZERO:
                     continue
-                p.seen.get(ctl) or p.probe(ctl)
-                known = any(v["address"] == ctl for v in nodes.values())
-                src, dst = nid(ctl), nid(addr)
-                eid = f"{kind.lower()}-{src}-{dst}"
-                if not any(e["edgeId"] == eid for e in edges):
-                    edges.append({"edgeId": eid, "kind": kind, "from": src, "to": dst, "direct": True})
-                if not known:
-                    nxt.append(ctl)
-        frontier = nxt
-        if not frontier:
-            break
+                walked.add(addr)
+                n = p.seen.get(addr) or p.probe(addr)
+                for kind, ctl in (("OWNER_OF", ck._owner(n)), ("UPGRADE_ADMIN_OF", n.proxy_admin if (n.implementation or n.beacon or n.diamond) else None)):
+                    if not ctl or ctl == addr:
+                        continue
+                    p.seen.get(ctl) or p.probe(ctl)
+                    known = any(v["address"] == ctl for v in nodes.values())
+                    src, dst = nid(ctl), nid(addr)
+                    eid = f"{kind.lower()}-{src}-{dst}"
+                    if not any(e["edgeId"] == eid for e in edges):
+                        edges.append({"edgeId": eid, "kind": kind, "from": src, "to": dst, "direct": True})
+                    if not known:
+                        nxt.append(ctl)
+            frontier = nxt
+            if not frontier:
+                break
+
+    walk([n["address"] for n in nodes.values()])
+    if expand_timelocks:
+        # every timelock in the graph becomes a component, so its own roles fall inside the completeness check; a holder
+        # found this way can sit behind another timelock, hence the loop
+        done = {c["address"] for c in comps}
+        for _ in range(4):
+            todo = [n["address"] for n in nodes.values() if n["address"] not in done and n["type"] == "TIMELOCK"]
+            if not todo:
+                break
+            for addr in todo:
+                done.add(addr)
+                add_component(p.seen[addr])
+            walk([n["address"] for n in nodes.values()])
     for pw in powers:
         n = nodes[pw["controllerNodeId"]]
         for k in ("threshold", "controllerCount", "delay"):
@@ -373,13 +517,21 @@ def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, r
 def render(report: dict) -> str:
     s = report["summary"]
     out = [f"ERC-8241 check at block {report['block']} ({report['blockHash'][:12]}…), chain {report['chainId']}, nonce {report['nonce']}",
-           f"ok {s['ok']} · mismatch {s['mismatch']} · unverifiable {s['unverifiable']} · undisclosed {s['undisclosed']}", ""]
+           f"ok {s['ok']} · mismatch {s['mismatch']} · unverifiable {s['unverifiable']} · undisclosed {s['undisclosed']}"
+           + (f" · out of scope {s['outOfScope']}" if s.get("outOfScope") else ""), ""]
     for r in report["results"]:
         if r["status"] != "ok":
             out.append(f"{r['status'].upper():12} {r['record']} {r['id']}: {r['detail']}")
     for u in report["undisclosed"]:
         role = f" {u['role']}" if u["role"] else ""
         out.append(f"UNDISCLOSED  {u['kind']}{role} over {u['component']} held by {u['holder']} ({u['holderType']})")
+    for o in report.get("outOfScope", []):
+        seen = "; ".join(f"{h['role']} {'anyone' if h['holderType'] == 'ANYONE' else h['holder'] + ' (' + h['holderType'] + ')'}"
+                         for h in o["observed"]) or "no holder read"
+        out.append(f"OUT OF SCOPE timelock {o['address']} (delay {o['delay']}s) is a node, not a declared component: who can schedule, "
+                   f"execute and cancel on it is not part of this disclosure. On-chain: {seen}"
+                   + ("" if o["complete"] else " (named addresses only; replay role logs for every holder)"))
+    if report.get("outOfScope"):
+        out.append("             declare each as a component to bring it into the completeness check (`disclosure draft` does)")
     out += ["", report["scope"]]
     return "\n".join(out)
-
