@@ -145,6 +145,27 @@ def test_legacy_multisig_is_read_with_its_threshold(anvil, artifacts, tmp_path):
     assert any(r["status"] == "mismatch" and "threshold declared 3, on-chain 2" in r["detail"] for r in report["results"])
 
 
+def test_a_signer_swap_that_keeps_the_count_is_a_mismatch(anvil, artifacts):  # noqa: F811
+    """Threshold and owner count do not move when one signer replaces another. With the signer set declared, they do."""
+    w3 = anvil
+    ms = _deploy(w3, *artifacts["LegacyMultisigLike"])
+    owned = _deploy(w3, *artifacts["SettableOwner"])
+    _send(w3, owned.functions.setOwner(ms.address))
+    assert "controllers" not in next(x for x in draft(w3, [owned.address], "T")["nodes"] if x["address"] == ms.address)
+    d = draft(w3, [owned.address], "T", signers=True)
+    node = next(x for x in d["nodes"] if x["address"] == ms.address)
+    assert [int(x, 16) for x in node["controllers"]] == [0x1001, 0x1002, 0x1003]
+    assert Checker(w3).check(d)["summary"]["mismatch"] == 0
+    node["controllers"][0] = w3.eth.accounts[9]              # same count, same threshold, a different signer
+    report = Checker(w3).check(d)
+    [r] = [r for r in report["results"] if r["record"] == "node" and r["id"] == node["nodeId"]]
+    assert r["status"] == "mismatch" and "on-chain, not declared:" in r["detail"] and "declared, not on-chain:" in r["detail"]
+    eoa = next(x for x in d["nodes"] if x["type"] == "EOA") if any(x["type"] == "EOA" for x in d["nodes"]) else None
+    if eoa:
+        eoa["controllers"] = []
+        assert any("declares controllers, but the node is EOA" in r["detail"] for r in Checker(w3).check(d)["results"])
+
+
 def test_a_safe_is_still_a_safe(anvil, artifacts):  # noqa: F811
     w3 = anvil
     ms = _deploy(w3, *artifacts["MultisigLike"])       # getThreshold() + getOwners()

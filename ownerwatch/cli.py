@@ -170,6 +170,8 @@ def main(argv: list[str] | None = None) -> int:
     dd.add_argument("--no-expand-timelocks", dest="expand_timelocks", action="store_false",
                     help="leave each timelock as a node with its delay only, instead of declaring it as a component with "
                          "who can schedule, execute and cancel on it")
+    dd.add_argument("--signers", action="store_true",
+                    help="list each multisig's signer addresses on its node (controllers); check then fails when a signer changes")
     dc = dsub.add_parser("check", help="check an ERC-8241 disclosure (JSON) against chain state; exit 1 on any mismatch or undisclosed power")
     dc.add_argument("file")
     dc.add_argument("--rpc", required=True)
@@ -194,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
     di.add_argument("--block", type=int, default=None, help="read at this block (default: latest)")
     di.add_argument("--no-expand-timelocks", dest="expand_timelocks", action="store_false",
                     help="leave each timelock as a node with its delay only, instead of declaring it as a component")
+    di.add_argument("--signers", action="store_true", help="list each multisig's signer addresses on its node (controllers)")
     a = p.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stderr)
@@ -206,12 +209,13 @@ def main(argv: list[str] | None = None) -> int:
         opts = dict(roles_from_logs=a.roles_from_logs, logs_w3=logs_w3, from_block=a.from_block)
         try:
             if a.dcmd == "draft":
-                print(json.dumps(draft(w3, a.addresses, a.name, a.block, expand_timelocks=a.expand_timelocks, **opts), indent=2))
+                print(json.dumps(draft(w3, a.addresses, a.name, a.block, expand_timelocks=a.expand_timelocks, signers=a.signers, **opts),
+                                 indent=2))
                 return 0
             if a.dcmd == "init":
                 base = Path(a.dir)
                 # chain read first; files written only on success
-                discl = draft(w3, a.addresses, a.name, a.block, expand_timelocks=a.expand_timelocks, **opts)
+                discl = draft(w3, a.addresses, a.name, a.block, expand_timelocks=a.expand_timelocks, signers=a.signers, **opts)
                 disc_path = base / "erc-8241.json"
                 disc_path.write_text(json.dumps(discl, indent=2))
                 wf_path = base / ".github" / "workflows" / "control-disclosure.yml"

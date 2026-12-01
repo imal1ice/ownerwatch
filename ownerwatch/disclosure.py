@@ -227,6 +227,17 @@ class Checker:
             for key, val in observed.items():
                 if key in n and n[key] != val:
                     problems.append(f"{key} declared {n[key]}, on-chain {val}")
+            if "controllers" in n:
+                # the signer set, when a disclosure carries it: a swap that keeps the count changes no number
+                if obs.kind not in MULTISIG_KINDS:
+                    problems.append(f"declares controllers, but the node is {t_obs}")
+                else:
+                    declared, onchain = {_a(x) for x in n["controllers"]}, set(obs.safe_owners)
+                    if declared != onchain:
+                        problems.append("controllers differ: " + "; ".join(
+                            f"{what} {', '.join(sorted(xs))}" for what, xs in (("on-chain, not declared:", onchain - declared),
+                                                                           ("declared, not on-chain:", declared - onchain)) if xs))
+                    observed["controllers"] = sorted(onchain, key=str.lower)
             self._add("node", nid, "mismatch" if problems else "ok", "; ".join(problems) or f"{t_obs} at {n['address']}",
                       {k: n.get(k) for k in ("type", *observed) if k in n}, {"type": t_obs, **{k: v for k, v in observed.items() if v is not None}})
 
@@ -393,12 +404,14 @@ class Checker:
 
 
 def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, roles_from_logs: bool = False,
-          logs_w3: Web3 | None = None, from_block: int | None = None, expand_timelocks: bool = True) -> dict:
+          logs_w3: Web3 | None = None, from_block: int | None = None, expand_timelocks: bool = True,
+          signers: bool = False) -> dict:
     """A starting disclosure from chain state: one component per address, one node per controller, the powers seen.
 
     A timelock that controls a component becomes a component itself (unless expand_timelocks is off), with whoever
     can schedule, execute and cancel on it declared as powers. Left as a bare node, a timelock shows its delay and
-    nothing else: the disclosure would check clean while a single key held every role on it."""
+    nothing else: the disclosure would check clean while a single key held every role on it. With `signers`, each
+    multisig node also lists its signer addresses (`controllers`), which the check then holds to the chain."""
     ck = Checker(w3, block, roles_from_logs, logs_w3, from_block)
     p = ck.prober
     roots = [p.probe(a) for a in addresses]
@@ -416,6 +429,8 @@ def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, r
             nodes[key] = {"nodeId": key, "type": NODE_TYPES.get(n.kind, "CONTRACT"), "address": addr}
             if n.kind in MULTISIG_KINDS:
                 nodes[key].update(threshold=n.safe_threshold, controllerCount=len(n.safe_owners))
+                if signers:
+                    nodes[key]["controllers"] = sorted(n.safe_owners, key=str.lower)
             if n.kind in TIMELOCK_KINDS:
                 nodes[key]["delay"] = n.delay
         return key
