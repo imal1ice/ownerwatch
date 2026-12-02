@@ -122,6 +122,89 @@ def test_a_compound_style_timelock_declares_its_admin(anvil, artifacts):  # noqa
     assert [(u["kind"], u["holder"]) for u in Checker(w3).check(d)["undisclosed"]] == [("OWNERSHIP", w3.eth.accounts[0])]
 
 
+# ---- what is attached to a multisig: modules and a guard
+
+@pytest.fixture
+def safe_with_module(anvil, artifacts):  # noqa: F811
+    """A contract owned by a 2-of-4 Safe that has one module enabled: the module executes without the four signers."""
+    w3 = anvil
+    safe = _deploy(w3, *artifacts["SafeWithModule"])
+    _send(w3, safe.functions.addModule(w3.eth.accounts[6]))
+    owned = _deploy(w3, *artifacts["SettableOwner"])
+    _send(w3, owned.functions.setOwner(safe.address))
+    return w3, owned, safe
+
+
+def test_draft_declares_a_safes_module_and_the_check_holds_it(safe_with_module):
+    w3, owned, safe = safe_with_module
+    d = draft(w3, [owned.address], "T")
+    addr = {n["nodeId"]: n["address"] for n in d["nodes"]}
+    [e] = [e for e in d["edges"] if e["kind"] == "MODULE_OF"]
+    assert (addr[e["from"]], addr[e["to"]]) == (w3.eth.accounts[6], safe.address)
+    report = Checker(w3).check(d)
+    assert report["summary"]["mismatch"] == 0 and report["outOfScope"] == []
+    assert {r["status"] for r in report["results"] if r["id"] == e["edgeId"]} == {"ok"}
+    node = next(n for n in d["nodes"] if n["nodeId"] == e["from"])
+    node["address"] = w3.eth.accounts[8]                    # a module that is not enabled
+    report = Checker(w3).check(d)
+    [r] = [r for r in report["results"] if r["id"] == e["edgeId"]]
+    assert r["status"] == "mismatch" and "not an enabled module on-chain" in r["detail"]
+    assert [o["observed"][0]["holder"] for o in report["outOfScope"]] == [w3.eth.accounts[6]]     # and the real one is now undeclared
+
+
+def test_a_safe_whose_module_is_not_declared_is_named_out_of_scope(safe_with_module, tmp_path, capsys):
+    """Threshold and owner count match, nothing is undisclosed on the component, and the file never names the one
+    address that can act for the Safe without any signer."""
+    w3, owned, safe = safe_with_module
+    d = draft(w3, [owned.address], "T")
+    d["edges"] = [e for e in d["edges"] if e["kind"] != "MODULE_OF"]
+    d["protocol"]["manifestHash"] = manifest_hash(d)
+    report = Checker(w3).check(d)
+    assert report["summary"]["mismatch"] == 0 and report["undisclosed"] == [] and report["summary"]["outOfScope"] == 1
+    [o] = report["outOfScope"]
+    assert (o["type"], o["address"], o["threshold"], o["controllerCount"]) == ("MULTISIG", safe.address, 2, 4)
+    assert o["observed"] == [{"role": "module", "holder": w3.eth.accounts[6], "holderType": "EOA"}]
+    text = render(report)
+    assert f"OUT OF SCOPE multisig {safe.address} (2 of 4)" in text and "MODULE_OF" in text
+    f = tmp_path / "d.json"
+    f.write_text(json.dumps(d))
+    rpc = w3.provider.endpoint_uri
+    assert main(["disclosure", "check", str(f), "--rpc", rpc, "--no-roles-from-logs"]) == 0
+    assert main(["disclosure", "check", str(f), "--rpc", rpc, "--no-roles-from-logs", "--strict"]) == 1
+
+
+def test_a_transaction_guard_is_declared_and_missed_when_left_out(anvil, artifacts):  # noqa: F811
+    w3 = anvil
+    safe = _deploy(w3, *artifacts["SafeWithGuardLike"])       # guard 0x1111…1111 in the guard slot
+    owned = _deploy(w3, *artifacts["SettableOwner"])
+    _send(w3, owned.functions.setOwner(safe.address))
+    d = draft(w3, [owned.address], "T")
+    addr = {n["nodeId"]: n["address"] for n in d["nodes"]}
+    [g] = [e for e in d["edges"] if e["kind"] == "GUARD_OF"]
+    assert int(addr[g["from"]], 16) == int("11" * 20, 16) and addr[g["to"]] == safe.address
+    assert Checker(w3).check(d)["outOfScope"] == []
+    d["edges"] = [e for e in d["edges"] if e["kind"] != "GUARD_OF"]
+    [o] = Checker(w3).check(d)["outOfScope"]
+    assert [h["role"] for h in o["observed"]] == ["guard"]
+
+
+def test_a_delay_modifiers_own_modules_are_declared(anvil, artifacts):  # noqa: F811
+    """A Zodiac Delay modifier is a module that has modules: whoever is enabled on it can queue for the Safe."""
+    w3 = anvil
+    safe = _deploy(w3, *artifacts["SafeWithModule"])
+    delay = _deploy(w3, *artifacts["DelayModuleLike"])
+    _send(w3, delay.functions.addModule(w3.eth.accounts[7]))
+    _send(w3, safe.functions.addModule(delay.address))
+    owned = _deploy(w3, *artifacts["SettableOwner"])
+    _send(w3, owned.functions.setOwner(safe.address))
+    d = draft(w3, [owned.address], "T")
+    addr = {n["nodeId"]: n["address"] for n in d["nodes"]}
+    pairs = {(addr[e["from"]], addr[e["to"]]) for e in d["edges"] if e["kind"] == "MODULE_OF"}
+    assert pairs == {(delay.address, safe.address), (w3.eth.accounts[7], delay.address)}
+    report = Checker(w3).check(d)
+    assert report["summary"]["mismatch"] == 0 and report["outOfScope"] == []
+
+
 # ---- an older multisig is a multisig
 
 def test_legacy_multisig_is_read_with_its_threshold(anvil, artifacts, tmp_path):  # noqa: F811

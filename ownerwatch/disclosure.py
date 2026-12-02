@@ -24,6 +24,9 @@ NODE_TYPES = {"eoa": "EOA", "safe": "MULTISIG", "legacy-multisig": "MULTISIG", "
 TIMELOCK_KINDS = ("timelock", "legacy-timelock")
 # PowerKinds chain state can settle. Anything else is reported as unverifiable, never as ok.
 VERIFIABLE = {"UPGRADE", "OWNERSHIP", "ROLE"}
+# Edge kinds chain state can settle: who owns or upgrades a node, and what is attached to a multisig -- a module, which
+# can execute from it without its signers, and a transaction guard, which can revert whatever they sign.
+EDGE_KINDS = ("OWNER_OF", "UPGRADE_ADMIN_OF", "MODULE_OF", "GUARD_OF")
 DIAMOND_CUT = ("diamondCut((address,uint8,bytes4[])[],address,bytes)", ["(address,uint8,bytes4[])[]", "address", "bytes"])
 MAX_SIM_CANDIDATES = 25     # addresses a draft tries the upgrade from on a UUPS proxy: its owner and its role holders
 
@@ -58,6 +61,10 @@ class Checker:
         """Who holds a contract outright: owner(), or admin() on a Compound-style timelock, which has no owner() and
         gives its admin every call it has (queue, execute, cancel)."""
         return t.owner or (t.admin if t.kind == "legacy-timelock" else None)
+
+    def _modules(self, t) -> list[str]:
+        """Modules enabled on a node: a Safe's, or those of a Zodiac modifier (a Delay, say), which lists them the same way."""
+        return t.safe_modules if t.kind == "safe" else ([] if t.kind == "eoa" else self.prober._safe_modules(t.address))
 
     @staticmethod
     def _unnamed(t) -> bool:
@@ -343,12 +350,17 @@ class Checker:
         for e in d.get("edges", []):
             eid, kind = e["edgeId"], e.get("kind", "").upper()
             src, dst = bound(e.get("from")), bound(e.get("to"))
-            if kind not in ("OWNER_OF", "UPGRADE_ADMIN_OF") or not src or not dst:
+            if kind not in EDGE_KINDS or not src or not dst:
                 self._add("edge", eid, "unverifiable", f"{kind or 'no kind'} between nodes without address bindings is not settled by chain state"
-                          if kind in ("OWNER_OF", "UPGRADE_ADMIN_OF") else f"{kind or 'no kind'} is not settled by chain state")
+                          if kind in EDGE_KINDS else f"{kind or 'no kind'} is not settled by chain state")
                 continue
             t = self._node(dst)
-            obs = self._owner(t) if kind == "OWNER_OF" else t.proxy_admin
+            if kind == "MODULE_OF":      # enabled on a Safe, or on a Zodiac modifier that keeps the same module list
+                enabled = src in self._modules(t)
+                self._add("edge", eid, "ok" if enabled else "mismatch",
+                          f"{e['from']} {kind} {e['to']}" + ("" if enabled else ": not an enabled module on-chain"), src, src if enabled else None)
+                continue
+            obs = self._owner(t) if kind == "OWNER_OF" else t.safe_guard if kind == "GUARD_OF" else t.proxy_admin
             self._add("edge", eid, "ok" if obs == src else "mismatch",
                       f"{e['from']} {kind} {e['to']}" + ("" if obs == src else f": on-chain {obs}"), src, obs)
 
@@ -388,6 +400,25 @@ class Checker:
                                 "holderType": NODE_TYPES.get(self._node(self._owner(t)).kind, "?")})
             out_of_scope.append({"node": nid, "address": addr, "type": "TIMELOCK", "delay": t.delay, "observed": holders,
                                  "complete": bool(self.roles_from_logs) or not self.prober._supports_access_control(addr)})
+        # A multisig's threshold says how many signers must agree. A module enabled on it executes without them, and a
+        # transaction guard can revert whatever they sign: both change what "5 of 9" is worth, and neither shows in the
+        # node's numbers. A Safe whose modules or guard no MODULE_OF / GUARD_OF edge declares is named here too.
+        edges_to: dict[tuple[str, str], set[str]] = {}
+        for e in d.get("edges", []):
+            if bound(e.get("from")) and bound(e.get("to")):
+                edges_to.setdefault((e.get("kind", "").upper(), bound(e["to"])), set()).add(bound(e["from"]))
+        for nid, n in nodes.items():
+            addr = bound(nid)
+            t = self._node(addr) if addr else None
+            if t is None or t.kind != "safe":
+                continue
+            missing = [{"role": "module", "holder": m, "holderType": NODE_TYPES.get(self._node(m).kind, "?")}
+                       for m in t.safe_modules if m not in edges_to.get(("MODULE_OF", addr), set())]
+            if t.safe_guard and t.safe_guard not in edges_to.get(("GUARD_OF", addr), set()):
+                missing.append({"role": "guard", "holder": t.safe_guard, "holderType": NODE_TYPES.get(self._node(t.safe_guard).kind, "?")})
+            if missing:
+                out_of_scope.append({"node": nid, "address": addr, "type": "MULTISIG", "threshold": t.safe_threshold,
+                                     "controllerCount": len(t.safe_owners), "observed": missing, "complete": True})
         block = self.w3.eth.get_block(self.block)
         summary = {s: sum(1 for r in self.results if r["status"] == s) for s in ("ok", "mismatch", "unverifiable")}
         summary["undisclosed"] = len(undisclosed)
@@ -519,6 +550,20 @@ def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, r
                 done.add(addr)
                 add_component(p.seen[addr])
             walk([n["address"] for n in nodes.values()])
+    # what is attached to each multisig: its modules (and theirs: a Delay modifier's queuers) and its transaction guard
+    attached: set[str] = set()
+    for _ in range(4):
+        todo = [n["address"] for n in nodes.values() if n["address"] not in attached and n["address"] != ZERO]
+        if not todo:
+            break
+        for addr in todo:
+            attached.add(addr)
+            t = p.seen.get(addr) or p.probe(addr)
+            for kind, srcs in (("MODULE_OF", ck._modules(t)), ("GUARD_OF", [t.safe_guard] if t.kind == "safe" and t.safe_guard else [])):
+                for src in srcs:
+                    a, b = nid(src), nid(addr)
+                    edges.append({"edgeId": f"{kind.lower()}-{a}-{b}", "kind": kind, "from": a, "to": b, "direct": True})
+        walk([n["address"] for n in nodes.values()])
     for pw in powers:
         n = nodes[pw["controllerNodeId"]]
         for k in ("threshold", "controllerCount", "delay"):
@@ -547,10 +592,17 @@ def render(report: dict) -> str:
     for o in report.get("outOfScope", []):
         seen = "; ".join(f"{h['role']} {'anyone' if h['holderType'] == 'ANYONE' else h['holder'] + ' (' + h['holderType'] + ')'}"
                          for h in o["observed"]) or "no holder read"
+        if o["type"] == "MULTISIG":
+            out.append(f"OUT OF SCOPE multisig {o['address']} ({o['threshold']} of {o['controllerCount']}) has a module or guard this "
+                       f"disclosure does not declare: a module executes without the signers, a guard can revert what they sign. On-chain: {seen}")
+            continue
         out.append(f"OUT OF SCOPE timelock {o['address']} (delay {o['delay']}s) is a node, not a declared component: who can schedule, "
                    f"execute and cancel on it is not part of this disclosure. On-chain: {seen}"
                    + ("" if o["complete"] else " (named addresses only; replay role logs for every holder)"))
-    if report.get("outOfScope"):
-        out.append("             declare each as a component to bring it into the completeness check (`disclosure draft` does)")
+    kinds = {o["type"] for o in report.get("outOfScope", [])}
+    if "TIMELOCK" in kinds:
+        out.append("             declare each timelock as a component to bring it into the completeness check (`disclosure draft` does)")
+    if "MULTISIG" in kinds:
+        out.append("             declare each module with a MODULE_OF edge and the guard with GUARD_OF (`disclosure draft` does)")
     out += ["", report["scope"]]
     return "\n".join(out)
