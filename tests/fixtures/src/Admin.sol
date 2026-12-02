@@ -622,3 +622,13 @@ contract NominatedOwnable {
     address public nominatedOwner;
     function nominateNewOwner(address n) external { require(msg.sender == owner, "Only the contract owner may perform this action"); nominatedOwner = n; }
 }
+
+/// Ownable2Step: the owner names a successor, who becomes owner only by accepting. Between the two calls the contract
+/// has an owner and a pending owner, and the pending one can take it over without anything more from the owner.
+contract TwoStepOwnable {
+    address public owner = msg.sender;
+    address public pendingOwner;
+    function transferOwnership(address n) external { require(msg.sender == owner, "owner"); pendingOwner = n; }
+    function acceptOwnership() external { require(msg.sender == pendingOwner, "pending"); owner = pendingOwner; pendingOwner = address(0); }
+}
+

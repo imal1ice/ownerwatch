@@ -23,7 +23,7 @@ NODE_TYPES = {"eoa": "EOA", "safe": "MULTISIG", "legacy-multisig": "MULTISIG", "
               "proxy": "CONTRACT", "contract": "CONTRACT", "aragon-app": "CONTRACT", "access-manager": "CONTRACT"}
 TIMELOCK_KINDS = ("timelock", "legacy-timelock")
 # PowerKinds chain state can settle. Anything else is reported as unverifiable, never as ok.
-VERIFIABLE = {"UPGRADE", "OWNERSHIP", "ROLE"}
+VERIFIABLE = {"UPGRADE", "OWNERSHIP", "PENDING_OWNERSHIP", "ROLE"}
 # Edge kinds chain state can settle: who owns or upgrades a node, and what is attached to a multisig -- a module, which
 # can execute from it without its signers, and a transaction guard, which can revert whatever they sign.
 EDGE_KINDS = ("OWNER_OF", "UPGRADE_ADMIN_OF", "MODULE_OF", "GUARD_OF")
@@ -353,6 +353,12 @@ class Checker:
                 problems.append(f"upgradeable declared {c['upgradeable']}, on-chain {upgradeable}")
             if c.get("implementation") and _a(c["implementation"]) != obs.implementation:
                 problems.append(f"implementation declared {c['implementation']}, on-chain {obs.implementation}")
+            if "facets" in c:      # a Diamond's code is a set of addresses, not one implementation
+                declared_f, onchain_f = {_a(x) for x in c["facets"]}, set(obs.facets)
+                if declared_f != onchain_f:
+                    problems.append("facets differ: " + "; ".join(
+                        f"{what} {', '.join(sorted(xs))}" for what, xs in (("on-chain, not declared:", onchain_f - declared_f),
+                                                                       ("declared, not on-chain:", declared_f - onchain_f)) if xs))
             if c.get("adminNodeId") and upgradeable and obs.proxy_admin and bound(c["adminNodeId"]) != obs.proxy_admin:
                 problems.append(f"admin declared {c['adminNodeId']} ({bound(c['adminNodeId'])}), on-chain upgrade admin {obs.proxy_admin}")
             # a UUPS proxy (or a Diamond's diamondCut) keeps its upgrade authority in code, which no slot names: it is
@@ -410,6 +416,9 @@ class Checker:
             elif kind == "OWNERSHIP":
                 obs, key = self._owner(target), ("OWNERSHIP", target.address, None)
                 ok = ctl == obs
+            elif kind == "PENDING_OWNERSHIP":     # a two-step transfer in flight: this account can take ownership by accepting
+                obs, key = target.pending_owner, ("PENDING_OWNERSHIP", target.address, None)
+                ok = ctl == obs
             else:
                 role = p.get("role") or "DEFAULT_ADMIN_ROLE"
                 manager = self._am_of(target)
@@ -464,6 +473,8 @@ class Checker:
                 seen.append(("UPGRADE", None, t.proxy_admin))
             if self._owner(t):
                 seen.append(("OWNERSHIP", None, self._owner(t)))
+            if t.pending_owner:
+                seen.append(("PENDING_OWNERSHIP", None, t.pending_owner))
             for h, holders in self.observed_roles(t).items():
                 seen += [("ROLE", h, x) for x in holders]
             for rid, holders in self.observed_am_roles(t).items():
@@ -568,10 +579,15 @@ def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, r
             comp["adminNodeId"] = nid(r.proxy_admin)
             powers.append({"powerId": f"upgrade-{cid}", "kind": "UPGRADE", "enabled": True, "target": cid,
                            "controllerNodeId": nid(r.proxy_admin)})
+        if r.diamond and r.facets:
+            comp["facets"] = sorted(r.facets, key=str.lower)
         owner = ck._owner(r)
         if owner:
             powers.append({"powerId": f"ownership-{cid}", "kind": "OWNERSHIP", "enabled": True, "target": cid,
                            "controllerNodeId": nid(owner)})
+        if r.pending_owner:     # named as the next owner and able to accept: control with a date attached
+            powers.append({"powerId": f"pending-ownership-{cid}", "kind": "PENDING_OWNERSHIP", "enabled": True, "target": cid,
+                           "controllerNodeId": nid(r.pending_owner)})
         # everyone the chain names on this contract: tried below as the upgrader when no slot names one. That includes
         # one hop through a contract it names -- a role registry whose owner is the only account allowed to upgrade
         holders_seen: list[str] = [x for x in (owner, r.admin, *r.wards) if x and x != r.address]

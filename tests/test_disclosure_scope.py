@@ -410,6 +410,42 @@ def test_an_upgrade_gated_through_a_role_registry_is_found_and_proven(anvil, art
     assert report["undisclosed"] == [] and report["outOfScope"] == []
 
 
+# ---- control in flight, and code that is a set
+
+def test_a_pending_owner_is_declared_and_missed_when_left_out(anvil, artifacts):  # noqa: F811
+    """Mid-way through a two-step transfer the named successor can take the contract by accepting. A disclosure that
+    lists only the current owner leaves that out."""
+    w3 = anvil
+    own = _deploy(w3, *artifacts["TwoStepOwnable"])
+    d = draft(w3, [own.address], "T")
+    assert [p["kind"] for p in d["powers"]] == ["OWNERSHIP"]                 # no transfer in flight: nothing pending
+    _send(w3, own.functions.transferOwnership(w3.eth.accounts[4]))
+    stale = Checker(w3).check(d)
+    assert [(u["kind"], u["holder"]) for u in stale["undisclosed"]] == [("PENDING_OWNERSHIP", w3.eth.accounts[4])]
+    d = draft(w3, [own.address], "T")
+    [pending] = [p for p in d["powers"] if p["kind"] == "PENDING_OWNERSHIP"]
+    assert next(n["address"] for n in d["nodes"] if n["nodeId"] == pending["controllerNodeId"]) == w3.eth.accounts[4]
+    report = Checker(w3).check(d)
+    assert report["summary"]["mismatch"] == 0 and report["undisclosed"] == []
+    _send(w3, own.functions.acceptOwnership(), sender=w3.eth.accounts[4])    # accepted: the file is now stale twice over
+    report = Checker(w3).check(d)
+    bad = {r["id"] for r in report["results"] if r["status"] == "mismatch"}
+    assert pending["powerId"] in bad and any(i.startswith("ownership-") for i in bad)
+
+
+def test_a_diamonds_facets_are_declared_and_held_to_the_chain(anvil, artifacts):  # noqa: F811
+    w3 = anvil
+    dia = _deploy(w3, *artifacts["DiamondLike"])
+    d = draft(w3, [dia.address], "T")
+    [comp] = d["components"]
+    assert comp["upgradeable"] is True and "implementation" not in comp
+    assert len(comp["facets"]) >= 1 and set(comp["facets"]) == set(Prober(w3).probe(dia.address).facets)
+    assert Checker(w3).check(d)["summary"]["mismatch"] == 0
+    comp["facets"] = [*comp["facets"], w3.eth.accounts[9]]                  # a facet the chain does not have
+    [r] = [r for r in Checker(w3).check(d)["results"] if r["record"] == "component"]
+    assert r["status"] == "mismatch" and "declared, not on-chain:" in r["detail"]
+
+
 # ---- a role with no getter still has a name
 
 def test_role_names_come_from_the_verified_source_when_there_is_no_getter(anvil, artifacts, monkeypatch):  # noqa: F811
