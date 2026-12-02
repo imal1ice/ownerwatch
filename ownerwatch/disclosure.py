@@ -395,6 +395,7 @@ class Checker:
                           f"{kind or 'no kind'} is not settled by chain state" if comp else "target is not a declared component")
                 continue
             target = self._node(_a(comp["address"]))
+            param_problem = None
             if not ctl:     # nothing to compare: "ok" here would vouch for a controller nobody can identify
                 self._add("power", pid, "unverifiable", f"controller {p.get('controllerNodeId')} has no address binding")
                 continue
@@ -426,6 +427,10 @@ class Checker:
                 if manager is not None and rid is not None:
                     res = self.prober._am_has_role(manager.address, [(rid, ctl)])[0]
                     obs, key = bool(res and res[0]), ("ROLE", target.address, f"{AM_ROLE_PREFIX}{rid}")
+                    # an AccessManager delays each member's calls by its own amount: the same role can be instant for one
+                    # holder and a week away for another
+                    if obs and "executionDelay" in p and p["executionDelay"] != res[1]:
+                        param_problem = (f"executionDelay declared {p['executionDelay']}s, on-chain {res[1]}s", p["executionDelay"], res[1])
                 elif target.kind == "access-manager":
                     self._add("power", pid, "unverifiable", f"role {role} is not an AccessManager role id")
                     continue
@@ -443,6 +448,8 @@ class Checker:
             declared_keys.add(key + (ctl,))
             n_before = len(self.results)
             self._params(p, ctl, pid)
+            if ok and param_problem:
+                self._add("power", pid, "mismatch", *param_problem)
             if ok and len(self.results) == n_before:
                 self._add("power", pid, "ok", f"{kind} over {p['target']} held by {p.get('controllerNodeId')}", ctl, obs)
             elif not ok:
@@ -601,11 +608,16 @@ def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, r
                 # the hash travels with the name, so the check does not depend on a verified ABI being reachable later
                 powers.append({"powerId": f"{role.lower()[:24]}-{cid}-{h[2:].lower()}", "kind": "ROLE", "role": role, "roleHash": rh,
                                "enabled": True, "target": cid, "controllerNodeId": nid(h)})
-        for rid, holders in ck.observed_am_roles(r).items():
+        am_holders = ck.observed_am_roles(r)       # replays the manager's role logs first, which fills in its members
+        am = ck._am_of(r)
+        am_delay = {(rid, h): dl for rid, hs in am.am_roles.items() for h, dl in hs} if am is not None else {}
+        for rid, holders in am_holders.items():
             for h in holders:
                 p.seen.get(h) or p.probe(h)
                 powers.append({"powerId": f"{AM_ROLE_PREFIX}{rid}-{cid}-{h[2:].lower()}", "kind": "ROLE", "role": f"{AM_ROLE_PREFIX}{rid}",
-                               "enabled": True, "target": cid, "controllerNodeId": nid(h)})
+                               "enabled": True, "target": cid, "controllerNodeId": nid(h),
+                               # the delay the manager puts on this holder's calls; it belongs to the pair, not to the role
+                               **({"executionDelay": am_delay[(rid, h)]} if (rid, h) in am_delay else {})})
         if ck._unnamed(r):
             # UUPS (or a Diamond with no owner()): no slot names who upgrades, so try it from the owner and every role
             # holder, and declare the ones a simulated upgrade succeeds from

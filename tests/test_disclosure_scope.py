@@ -446,6 +446,29 @@ def test_a_diamonds_facets_are_declared_and_held_to_the_chain(anvil, artifacts):
     assert r["status"] == "mismatch" and "declared, not on-chain:" in r["detail"]
 
 
+def test_an_access_managers_delay_per_holder_is_declared_and_checked(anvil, artifacts):  # noqa: F811
+    """One role, two holders: the manager makes one wait a week and lets the other act at once. That delay belongs to
+    the (role, holder) pair, and a disclosure that drops it makes the two look alike."""
+    w3 = anvil
+    am, target = _deploy(w3, *artifacts["AccessManagerLike"]), _deploy(w3, *artifacts["ManagedLike"])
+    _send(w3, target.functions.setAuthority(am.address))
+    slow, fast = w3.eth.accounts[3], w3.eth.accounts[4]
+    _send(w3, am.functions.grant(0, slow, 7 * 86400))
+    _send(w3, am.functions.grant(0, fast, 0))
+    d = draft(w3, [target.address], "T", **REPLAY)
+    addr = {n["nodeId"]: n["address"] for n in d["nodes"]}
+    delays = {addr[p["controllerNodeId"]]: p["executionDelay"] for p in d["powers"] if p.get("role") == "accessManager:0"}
+    assert delays == {slow: 7 * 86400, fast: 0}
+    report = Checker(w3, **REPLAY).check(d)
+    assert report["summary"]["mismatch"] == 0 and report["undisclosed"] == []
+    power = next(p for p in d["powers"] if addr[p["controllerNodeId"]] == slow)
+    power["executionDelay"] = 0                       # the file now says the slow holder is instant
+    [r] = [r for r in Checker(w3, **REPLAY).check(d)["results"] if r["id"] == power["powerId"]]
+    assert r["status"] == "mismatch" and "executionDelay declared 0s, on-chain 604800s" in r["detail"]
+    del power["executionDelay"]                       # a file from before this field: checked as it always was
+    assert Checker(w3, **REPLAY).check(d)["summary"]["mismatch"] == 1     # only the manifest hash, which the edit broke
+
+
 # ---- a role with no getter still has a name
 
 def test_role_names_come_from_the_verified_source_when_there_is_no_getter(anvil, artifacts, monkeypatch):  # noqa: F811
