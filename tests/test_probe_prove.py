@@ -51,6 +51,17 @@ def test_owner_transfer_proves(anvil, artifacts):  # noqa: F811
                and pr.holder == w3.eth.accounts[0] for pr in proofs)
 
 
+def test_nominated_ownership_proves(anvil, artifacts):  # noqa: F811
+    """Synthetix-style Owned has no transferOwnership: the owner's power is proven on nominateNewOwner."""
+    w3 = anvil
+    own = _deploy(w3, *artifacts["NominatedOwnable"])
+    p = Prober(w3)
+    p.probe(own.address)
+    p.prove()
+    [proof] = p.seen[own.address].proofs
+    assert proof.proven and proof.fn == "nominateNewOwner(address)" and proof.holder == w3.eth.accounts[0]
+
+
 def test_state_gated_is_not_simulated(anvil, artifacts):  # noqa: F811
     """A call gated by state as well as the caller reverts for everyone: never proven, reported as gated by state."""
     w3 = anvil

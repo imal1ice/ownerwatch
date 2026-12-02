@@ -614,3 +614,11 @@ contract RegistryUUPSImplLike {
     }
 }
 
+
+/// Synthetix's Owned: the owner nominates a successor, who accepts. There is no transferOwnership; the owner's power is
+/// proven on nominateNewOwner, which only the owner may call.
+contract NominatedOwnable {
+    address public owner = msg.sender;
+    address public nominatedOwner;
+    function nominateNewOwner(address n) external { require(msg.sender == owner, "Only the contract owner may perform this action"); nominatedOwner = n; }
+}

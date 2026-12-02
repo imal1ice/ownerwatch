@@ -104,6 +104,7 @@ STRANGER = Web3.to_checksum_address("0x000000000000000000000000000000000000dEaD"
 DUMMY_ADDR = Web3.to_checksum_address("0x0000000000000000000000000000000000000001")   # nonzero: a zero address trips sanity checks
 DUMMY_SALT = bytes(31) + b"\x01"
 OWNER_FNS = {"transferOwnership(address)": ["address"], "setOwner(address)": ["address"],
+             "nominateNewOwner(address)": ["address"],      # Synthetix's Owned: the owner names a successor, who then accepts
              "setPeer(uint32,bytes32)": ["uint32", "bytes32"], "setDelegate(address)": ["address"]}   # onlyOwner functions, tried in order: first present is simulated
 # upgradeTo first: on zos/older transparent proxies it is a clean admin-only call, while upgradeToAndCall(impl, "") can
 # self-call and revert. UUPS proxies have only upgradeToAndCall, so they fall through to it (empty data makes no call).
@@ -975,7 +976,7 @@ class Prober:
                 self._attempt(n, fn, "owner()", holder.address, types, [self._dummy(t) for t in types])
                 return
         n.proofs.append(Proof("onlyOwner function", "owner()", n.owner, False,
-                              "no transferOwnership/setOwner/setPeer/setDelegate in the code to simulate"))
+                              "no transferOwnership/setOwner/nominateNewOwner/setPeer/setDelegate in the code to simulate"))
 
     def _prove_diamond_cut(self, n: Node, holder: str) -> None:
         """Prove the diamondCut gate: an empty diamondCut([], 0x0, "") eth_call succeeds from the gate (a no-op cut)
