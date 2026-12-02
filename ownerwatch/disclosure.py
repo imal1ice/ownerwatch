@@ -42,6 +42,94 @@ def _a(x: str | None) -> str | None:
     return Web3.to_checksum_address(x) if x else None
 
 
+_RECORDS = (("components", "componentId", "component"), ("nodes", "nodeId", "node"), ("powers", "powerId", "power"), ("edges", "edgeId", "edge"))
+
+
+def _content(d: dict) -> str:
+    """What two versions are compared on: the canonical JSON without the nonce and the hash, which are about the
+    version, not about what it says."""
+    body = json.loads(json.dumps(d))
+    body.pop("nonce", None)
+    body.get("protocol", {}).pop("manifestHash", None)
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def diff(old: dict, new: dict) -> dict:
+    """What changed between two versions of a disclosure, and whether the nonce kept up. No chain is read.
+
+    The rule: two different files must not share a nonce. If anything the file says has changed, the nonce has to be
+    higher than before; it never goes down. Otherwise a reader holding "nonce 3, verified" cannot tell which nonce 3
+    was verified. A narrower scope is called out on its own: it changes what "complete" covers without changing any
+    declared control path, so an earlier check does not carry over."""
+    changes: list[dict] = []
+    for key, idk, label in _RECORDS:
+        a, b = ({x[idk]: x for x in d.get(key, []) if idk in x} for d in (old, new))
+        changes += [{"record": label, "id": i, "change": "added"} for i in sorted(b.keys() - a.keys())]
+        changes += [{"record": label, "id": i, "change": "removed"} for i in sorted(a.keys() - b.keys())]
+        for i in sorted(a.keys() & b.keys()):
+            fields = sorted(k for k in set(a[i]) | set(b[i]) if a[i].get(k) != b[i].get(k))
+            if fields:
+                changes.append({"record": label, "id": i, "change": "changed", "fields": {k: [a[i].get(k), b[i].get(k)] for k in fields}})
+    narrowed = False
+    sa, sb = old.get("scope") or {}, new.get("scope") or {}
+    for k in sorted(set(sa) | set(sb)):
+        va, vb = sa.get(k) or [], sb.get(k) or []
+        removed, added = [x for x in va if x not in vb], [x for x in vb if x not in va]
+        if removed or added:
+            changes.append({"record": "scope", "id": k, "change": "changed", "added": added, "removed": removed})
+            narrowed = narrowed or (k == "components" and bool(removed)) or (k == "exclusions" and bool(added))
+    pa, pb = ({k: v for k, v in (d.get("protocol") or {}).items() if k != "manifestHash"} for d in (old, new))
+    fields = sorted(k for k in set(pa) | set(pb) if pa.get(k) != pb.get(k))
+    if fields:
+        changes.append({"record": "protocol", "id": "protocol", "change": "changed", "fields": {k: [pa.get(k), pb.get(k)] for k in fields}})
+    if old.get("observedAtBlock") != new.get("observedAtBlock"):
+        changes.append({"record": "protocol", "id": "observedAtBlock", "change": "changed",
+                        "fields": {"observedAtBlock": [old.get("observedAtBlock"), new.get("observedAtBlock")]}})
+    changed = _content(old) != _content(new)
+    n0, n1 = old.get("nonce"), new.get("nonce")
+    if not (isinstance(n0, int) and isinstance(n1, int)) or isinstance(n0, bool) or isinstance(n1, bool):
+        rule, detail = "unverifiable", f"nonce is not a number in both versions ({n0!r} -> {n1!r})"
+    elif n1 < n0:
+        rule, detail = "violated", f"nonce went down ({n0} -> {n1})"
+    elif changed and n1 == n0:
+        rule, detail = "violated", f"the file changed and the nonce did not ({n0}): two different files share one nonce"
+    elif changed:
+        rule, detail = "ok", f"the file changed and the nonce increased ({n0} -> {n1})"
+    else:
+        rule, detail = "ok", "nothing the file says changed" + (f" (nonce {n0} -> {n1})" if n0 != n1 else f" (nonce {n0})")
+    return {"previousNonce": n0, "nonce": n1, "contentChanged": changed, "nonceRule": rule, "detail": detail,
+            "scopeNarrowed": narrowed, "changes": changes}
+
+
+def next_version(d: dict, previous: dict) -> dict:
+    """A fresh draft as the version after `previous`. If it says the same thing -- only the block it was read at moved --
+    the previous file is returned untouched: nothing changed since that nonce. Otherwise the draft gets the next nonce."""
+    same = lambda x: _content({**x, "observedAtBlock": None})     # noqa: E731
+    if same(d) == same(previous):
+        return previous
+    prev = previous.get("nonce")
+    out = {**d, "nonce": prev + 1 if isinstance(prev, int) and not isinstance(prev, bool) else d.get("nonce", 1)}
+    out["protocol"] = {**out.get("protocol", {})}
+    out["protocol"]["manifestHash"] = manifest_hash(out)
+    return out
+
+
+def render_diff(dd: dict) -> str:
+    out = [f"ERC-8241 diff: nonce {dd['previousNonce']} -> {dd['nonce']}, {len(dd['changes'])} change" + ("" if len(dd["changes"]) == 1 else "s")]
+    for c in dd["changes"]:
+        if c["record"] == "scope":
+            bits = [f"removed {', '.join(map(str, c['removed']))}" if c["removed"] else "", f"added {', '.join(map(str, c['added']))}" if c["added"] else ""]
+            out.append(f"SCOPE    {c['id']}: " + "; ".join(b for b in bits if b))
+        elif c["change"] == "changed":
+            out.append(f"CHANGED  {c['record']} {c['id']}: " + "; ".join(f"{k} {a!r} -> {b!r}" for k, (a, b) in c["fields"].items()))
+        else:
+            out.append(f"{c['change'].upper():8} {c['record']} {c['id']}")
+    if dd["scopeNarrowed"]:
+        out.append("         the scope is narrower than before: what an earlier check called complete no longer covers the same ground")
+    out.append(f"NONCE    {dd['nonceRule']}: {dd['detail']}")
+    return "\n".join(out)
+
+
 class Checker:
     def __init__(self, w3: Web3, block: int | None = None, roles_from_logs: bool = False,
                  logs_w3: Web3 | None = None, from_block: int | None = None):
@@ -207,7 +295,7 @@ class Checker:
             if power["delay"] != obs:
                 self._add("power", pid, "mismatch", f"delay declared {power['delay']}s, on-chain {obs}s", power["delay"], obs)
 
-    def check(self, d: dict) -> dict:
+    def check(self, d: dict, previous: dict | None = None) -> dict:
         nodes = {n["nodeId"]: n for n in d.get("nodes", [])}
         comps = {c["componentId"]: c for c in d.get("components", [])}
         bound = lambda nid: _a(nodes.get(nid, {}).get("address"))    # noqa: E731
@@ -216,6 +304,10 @@ class Checker:
             ok = declared_hash.lower() == manifest_hash(d)
             self._add("protocol", "manifestHash", "ok" if ok else "mismatch",
                       "manifest hash matches this file" if ok else "manifest hash does not match this file", declared_hash, manifest_hash(d))
+        changes = diff(previous, d) if previous is not None else None
+        if changes is not None:      # the version before this one: the nonce has to have kept up with what changed
+            self._add("protocol", "nonce", {"ok": "ok", "violated": "mismatch"}.get(changes["nonceRule"], "unverifiable"),
+                      changes["detail"], changes["previousNonce"], changes["nonce"])
         chain = d.get("protocol", {}).get("chainId")
         if chain is not None and chain != self.w3.eth.chain_id:
             self._add("protocol", "chainId", "mismatch", f"declared chain {chain}, RPC is chain {self.w3.eth.chain_id}", chain, self.w3.eth.chain_id)
@@ -425,7 +517,7 @@ class Checker:
         summary["outOfScope"] = len(out_of_scope)
         return {"block": self.block, "blockHash": "0x" + bytes(block["hash"]).hex(), "chainId": self.w3.eth.chain_id,
                 "nonce": d.get("nonce"), "summary": summary, "results": self.results, "undisclosed": undisclosed,
-                "outOfScope": out_of_scope,
+                "outOfScope": out_of_scope, **({"changes": changes} if changes is not None else {}),
                 "scope": ("completeness is checked over the declared components only, for upgrade admins, owner() and every "
                           "AccessControl role holder replayed from RoleGranted/RoleRevoked logs up to the pinned block"
                           if self.roles_from_logs else
@@ -604,5 +696,7 @@ def render(report: dict) -> str:
         out.append("             declare each timelock as a component to bring it into the completeness check (`disclosure draft` does)")
     if "MULTISIG" in kinds:
         out.append("             declare each module with a MODULE_OF edge and the guard with GUARD_OF (`disclosure draft` does)")
+    if report.get("changes"):
+        out += ["", "Since the previous version:", render_diff(report["changes"])]
     out += ["", report["scope"]]
     return "\n".join(out)

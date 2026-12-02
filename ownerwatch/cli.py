@@ -170,6 +170,8 @@ def main(argv: list[str] | None = None) -> int:
     dd.add_argument("--no-expand-timelocks", dest="expand_timelocks", action="store_false",
                     help="leave each timelock as a node with its delay only, instead of declaring it as a component with "
                          "who can schedule, execute and cancel on it")
+    dd.add_argument("--previous", metavar="OLD", help="the version this draft follows: keep that file as it is when nothing but the "
+                                                       "block changed, otherwise give the draft the next nonce")
     dd.add_argument("--signers", action="store_true",
                     help="list each multisig's signer addresses on its node (controllers); check then fails when a signer changes")
     dc = dsub.add_parser("check", help="check an ERC-8241 disclosure (JSON) against chain state; exit 1 on any mismatch or undisclosed power")
@@ -181,9 +183,16 @@ def main(argv: list[str] | None = None) -> int:
     dc.add_argument("--from-block", type=int, default=None, help="first block of the role replay (default: creation block)")
     dc.add_argument("--block", type=int, default=None, help="pin every read to this block (default: latest)")
     dc.add_argument("--json", action="store_true", help="print the full report as JSON")
+    dc.add_argument("--previous", metavar="OLD", help="the version before this one: also report what changed, and fail when the "
+                                                       "file changed but the nonce did not increase")
     dc.add_argument("--strict", action="store_true",
                     help="also exit 1 when the disclosure leans on a timelock it does not declare as a component (out of scope)")
     dc.add_argument("--badge", metavar="PATH", help="also write a shields.io endpoint-badge JSON (control disclosure: verified / N issues) to PATH")
+    df = dsub.add_parser("diff", help="what changed between two versions of a disclosure, and whether the nonce kept up; "
+                                      "reads no chain; exit 1 when the nonce rule is broken")
+    df.add_argument("old")
+    df.add_argument("new")
+    df.add_argument("--json", action="store_true", help="print the diff as JSON")
     di = dsub.add_parser("init", help="scaffold the whole flow in one step: draft the disclosure, write a CI workflow that checks it and emits a status badge, and print the README snippet")
     di.add_argument("addresses", nargs="+")
     di.add_argument("--rpc", required=True)
@@ -201,6 +210,16 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stderr)
 
+    if a.cmd == "disclosure" and a.dcmd == "diff":
+        from .disclosure import diff, render_diff
+        try:
+            dd = diff(json.loads(Path(a.old).read_text()), json.loads(Path(a.new).read_text()))
+        except (OSError, ValueError) as e:
+            print(f"error: could not read the disclosure files: {e}", file=sys.stderr)
+            return 2
+        print(json.dumps(dd, indent=2) if a.json else render_diff(dd))
+        return 1 if dd["nonceRule"] == "violated" else 0
+
     if a.cmd == "disclosure":
         from .disclosure import Checker, draft, render
         from .probe import make_w3
@@ -209,8 +228,14 @@ def main(argv: list[str] | None = None) -> int:
         opts = dict(roles_from_logs=a.roles_from_logs, logs_w3=logs_w3, from_block=a.from_block)
         try:
             if a.dcmd == "draft":
-                print(json.dumps(draft(w3, a.addresses, a.name, a.block, expand_timelocks=a.expand_timelocks, signers=a.signers, **opts),
-                                 indent=2))
+                d = draft(w3, a.addresses, a.name, a.block, expand_timelocks=a.expand_timelocks, signers=a.signers, **opts)
+                if a.previous:
+                    from .disclosure import next_version
+                    previous = json.loads(Path(a.previous).read_text())
+                    d = next_version(d, previous)
+                    print(f"unchanged since nonce {previous.get('nonce')}: the previous version stands" if d is previous
+                          else f"changed since nonce {previous.get('nonce')}: this draft is nonce {d.get('nonce')}", file=sys.stderr)
+                print(json.dumps(d, indent=2))
                 return 0
             if a.dcmd == "init":
                 base = Path(a.dir)
@@ -233,7 +258,8 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 0
-            report = Checker(w3, a.block, **opts).check(json.loads(Path(a.file).read_text()))
+            previous = json.loads(Path(a.previous).read_text()) if a.previous else None
+            report = Checker(w3, a.block, **opts).check(json.loads(Path(a.file).read_text()), previous)
         except (RuntimeError, ValueError, OSError, requests.RequestException, Web3Exception) as e:
             # a failed read proves nothing either way: exit 2 keeps it apart from exit 1, a real mismatch
             print(f"error: could not read chain state: {redact(e)}", file=sys.stderr)
