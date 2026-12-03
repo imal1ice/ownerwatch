@@ -174,6 +174,15 @@ class Checker:
         """Modules enabled on a node: a Safe's, or those of a Zodiac modifier (a Delay, say), which lists them the same way."""
         return t.safe_modules if t.kind == "safe" else ([] if t.kind == "eoa" else self.prober._safe_modules(t.address))
 
+    def _explorer_note(self) -> str:
+        """Said out loud when role holders did not come from a log replay: where they came from and what that can miss."""
+        src = self.prober.role_source
+        if not src:
+            return ""
+        return (f". Role holders of {len(src)} contract{'s' if len(src) != 1 else ''} were listed from an explorer's log index "
+                f"({', '.join(sorted(set(src.values())))}) and each confirmed with hasRole at the pinned block, because the log "
+                "endpoint serves ranges too narrow to replay; an index can miss a grant")
+
     def named_controllers(self, t) -> list[tuple[str, str]]:
         """(getter, address) for every controller a contract names through a getter of its own and the probe read:
         admin() or getAdmin() when it is not the upgrade admin or the owner, the named roles (curator(), guardian(),
@@ -645,7 +654,7 @@ class Checker:
                           "completeness is checked over the declared components only, for upgrade admins, owner(), a pending owner, "
                           "controllers named by getter (admin(), curator(), guardian(), dao(), ...) and the "
                           "roles ownerwatch tests (" + ", ".join(ROLES) + ") held by addresses the disclosure or the chain "
-                          "names; replay role logs for every holder")}
+                          "names; replay role logs for every holder") + self._explorer_note()}
 
 
 def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, roles_from_logs: bool = False,
@@ -801,10 +810,15 @@ def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, r
         for k in ("threshold", "controllerCount", "delay"):
             if k in n:
                 pw[k] = n[k]
+    assumptions = []
+    if p.role_source:     # where the role holders came from, when it was not a log replay
+        assumptions.append(f"Role holders of {', '.join(sorted(p.role_source))} were listed from an explorer's log index "
+                           f"({', '.join(sorted(set(p.role_source.values())))}) and each confirmed with hasRole at block {ck.block}; "
+                           "an index can miss a grant.")
     d = {"standard": "ERC-8241", "standardVersion": "core-draft",
          "protocol": {"name": name, "chainId": w3.eth.chain_id},
          "nonce": 1, "observedAtBlock": ck.block,
-         "scope": {"components": [c["componentId"] for c in comps], "assets": [], "exclusions": [], "assumptions": []},
+         "scope": {"components": [c["componentId"] for c in comps], "assets": [], "exclusions": [], "assumptions": assumptions},
          "nodes": list(nodes.values()), "components": comps, "powers": powers, "edges": edges}
     d["protocol"]["manifestHash"] = manifest_hash(d)
     return d

@@ -118,6 +118,48 @@ MINT_FN_NAME = re.compile(r"^(mint|issue)", re.I)
 SIMPLE_ARG = re.compile(r"^(address|bool|string|bytes\d*|u?int\d*)$")
 
 
+class LogRangeTooNarrow(RuntimeError):
+    """The RPC serves eth_getLogs only in ranges too small to cover what was asked within the request budget."""
+
+
+# Keyless explorers with an Etherscan-style logs API, per chain, best first. Used where an RPC's log ranges are too
+# narrow to replay a contract's history; whatever they list is confirmed against chain state before it counts.
+EXPLORERS = {1: ["https://eth.blockscout.com/api", "https://api.routescan.io/v2/network/mainnet/evm/1/etherscan/api"],
+             10: ["https://optimism.blockscout.com/api"], 100: ["https://gnosis.blockscout.com/api"], 137: ["https://polygon.blockscout.com/api"],
+             8453: ["https://base.blockscout.com/api"], 42161: ["https://arbitrum.blockscout.com/api"]}
+
+
+def explorer_role_grants(chain_id: int, addr: str, to_block: int) -> tuple[dict[str, set[str]], str] | None:
+    """Every (role hash, account) ever granted on addr up to to_block, from an explorer's log index, with the explorer's
+    host. None when the chain has no keyless explorer, none answers, or the contract has more grants than ten pages.
+    This is a list of candidates, not of holders: a grant may have been revoked, and an index can miss a log."""
+    topic = "0x" + bytes(Web3.keccak(text="RoleGranted(bytes32,address,address)")).hex()
+    for url in EXPLORERS.get(chain_id, []):
+        out: dict[str, set[str]] = {}
+        for page in range(1, 11):
+            rows = None
+            for attempt in range(3):
+                time.sleep(0.4)      # keyless limits are low: a steady pace gets further than bursts
+                try:
+                    r = requests.get(url, params={"module": "logs", "action": "getLogs", "fromBlock": 0, "toBlock": to_block,
+                                                  "address": addr, "topic0": topic, "page": page, "offset": 1000}, timeout=20)
+                    rows = r.json().get("result")
+                except (requests.RequestException, ValueError, AttributeError):
+                    rows = None
+                if isinstance(rows, list):
+                    break
+                time.sleep(2 * (attempt + 1))
+            if not isinstance(rows, list):
+                break
+            for x in rows:
+                t = x.get("topics") or []
+                if len(t) >= 3 and t[1] and t[2]:
+                    out.setdefault("0x" + t[1][2:].rjust(64, "0").lower(), set()).add(Web3.to_checksum_address("0x" + t[2][-40:]))
+            if len(rows) < 1000:
+                return out, url.split("/")[2]
+    return None
+
+
 class ProbeRpcError(RuntimeError):
     """A read failed for a reason other than the contract reverting. The report cannot be trusted past this point."""
 
@@ -284,6 +326,7 @@ class Prober:
         self.w3 = w3
         self.seen: dict[str, Node] = {}
         self.replayed: set[str] = set()      # addresses whose role logs were replayed
+        self.role_source: dict[str, str] = {}    # address -> explorer host, where holders came from an explorer's index
         self.incomplete: list[str] = []      # what this report could not cover; printed under Findings
         self._code_cache: dict[str, bytes] = {}
         self._mc = None
@@ -525,13 +568,21 @@ class Prober:
                         raise ProbeRpcError(f"eth_getLogs still rate limited after {limited} waits at block {start}") from e
                     time.sleep(min(2 ** limited, 30))
                     continue
-                if chunk <= 50 or not any(k in msg for k in ("range", "limit", "exceed", "large", "span", "many", "more than", "results")):
+                # some endpoints refuse a wide range with a bare HTTP 400 or 413 and keep the reason in a body the client drops
+                if chunk <= 50 or not any(k in msg for k in ("range", "limit", "exceed", "large", "span", "many", "more than", "results",
+                                                             "bad request", "413")):
                     raise          # pruned history, auth, method missing: smaller chunks will not help
                 ceiling = chunk // 2
                 chunk = ceiling
                 continue
             start = end + 1
             limited = 0
+            if ceiling is not None and start <= to_block and requests_made + (to_block - start + 1) // ceiling > budget:
+                # known after a handful of requests: say so now instead of spending the whole budget to find out
+                raise LogRangeTooNarrow(
+                    f"eth_getLogs on this RPC is limited to about {ceiling} blocks a request: the {to_block - from_block + 1} blocks "
+                    f"asked for would take about {(to_block - start + 1) // ceiling} more requests (budget {budget}). Pass --logs-rpc "
+                    "with an endpoint that serves wide ranges, or --from-block to start later")
             if ceiling is None or chunk * 2 <= ceiling:
                 chunk *= 2
             if log:
@@ -559,32 +610,55 @@ class Prober:
             if log:
                 log(f"  {addr}: scanning role logs from block {from_block}")
         params = {"address": addr, "topics": [[t for t in (granted, revoked, guards) if t]]}
-        if logs_w3 is None and self.w3.eth.chain_id in PUBLIC_LOG_RPCS:
-            try:
-                public = Web3(Web3.HTTPProvider(PUBLIC_LOG_RPCS[self.w3.eth.chain_id], request_kwargs={"timeout": 60}))
-                logs = self._get_logs_split(params, from_block, to_block or public.eth.block_number, w3=public, log=log)
-            except Exception as e:  # noqa: BLE001
-                if log:
-                    log(f"  public log gateway failed ({e}); falling back to --rpc")
-                logs = self._get_logs_split(params, from_block, to_block or self.w3.eth.block_number, log=log)
-        else:
-            logs = self._get_logs_split(params, from_block, to_block or (logs_w3 or self.w3).eth.block_number, w3=logs_w3, log=log)
-        logs.sort(key=lambda l: (l["blockNumber"], l["logIndex"]))
-        self.replayed.add(addr)
-        if is_am:
-            return self._am_replay(addr, logs, granted, guards)
-        names = self.role_names(addr)
-        names.update({("0x" + bytes(v).hex()): k for k, v in ROLES.items()})
-        holders: dict[str, set[str]] = {}
-        for lg in logs:
-            t0 = "0x" + bytes(lg["topics"][0]).hex()
-            role = "0x" + bytes(lg["topics"][1]).hex()
-            who = Web3.to_checksum_address("0x" + bytes(lg["topics"][2])[-20:].hex())
-            name = names.get(role, role)
-            if t0 == granted:
-                holders.setdefault(name, set()).add(who)
+        try:
+            if logs_w3 is None and self.w3.eth.chain_id in PUBLIC_LOG_RPCS:
+                try:
+                    public = Web3(Web3.HTTPProvider(PUBLIC_LOG_RPCS[self.w3.eth.chain_id], request_kwargs={"timeout": 60}))
+                    logs = self._get_logs_split(params, from_block, to_block or public.eth.block_number, w3=public, log=log)
+                except Exception as e:  # noqa: BLE001
+                    if log:
+                        log(f"  public log gateway failed ({e}); falling back to --rpc")
+                    logs = self._get_logs_split(params, from_block, to_block or self.w3.eth.block_number, log=log)
             else:
-                holders.get(name, set()).discard(who)
+                logs = self._get_logs_split(params, from_block, to_block or (logs_w3 or self.w3).eth.block_number, w3=logs_w3, log=log)
+        except LogRangeTooNarrow:
+            # The logs cannot be replayed from here in any reasonable time. For AccessControl there is another way to the
+            # same answer: every account an explorer ever saw granted a role, each tested with hasRole at the pinned block.
+            got = None if is_am else explorer_role_grants(self.w3.eth.chain_id, addr, to_block or self.w3.eth.block_number)
+            if got is None:
+                raise
+            grants, host = got
+            names = self.role_names(addr)
+            names.update({("0x" + bytes(v).hex()): k for k, v in ROLES.items()})
+            pairs = [(role, who) for role, accounts in grants.items() for who in sorted(accounts)]
+            held = self._batch_calls([(addr, _sel("hasRole(bytes32,address)") + bytes.fromhex(role[2:]) + _pad(who)) for role, who in pairs])
+            if any(r is None for r in held):
+                raise ProbeRpcError(f"hasRole on {addr} did not answer while confirming the explorer's role grants")
+            holders = {}
+            for (role, who), r in zip(pairs, held):
+                if len(r) == 32 and int.from_bytes(r, "big"):
+                    holders.setdefault(names.get(role, role), set()).add(who)
+            self.role_source[addr] = host
+            if log:
+                log(f"  {addr}: role grants read from {host} and confirmed with hasRole ({sum(len(v) for v in holders.values())} holders)")
+            logs = None
+        self.replayed.add(addr)
+        if logs is not None:
+            logs.sort(key=lambda l: (l["blockNumber"], l["logIndex"]))
+            if is_am:
+                return self._am_replay(addr, logs, granted, guards)
+            names = self.role_names(addr)
+            names.update({("0x" + bytes(v).hex()): k for k, v in ROLES.items()})
+            holders: dict[str, set[str]] = {}
+            for lg in logs:
+                t0 = "0x" + bytes(lg["topics"][0]).hex()
+                role = "0x" + bytes(lg["topics"][1]).hex()
+                who = Web3.to_checksum_address("0x" + bytes(lg["topics"][2])[-20:].hex())
+                name = names.get(role, role)
+                if t0 == granted:
+                    holders.setdefault(name, set()).add(who)
+                else:
+                    holders.get(name, set()).discard(who)
         out = {k: sorted(v) for k, v in holders.items() if v}
         n = self.seen.get(addr)
         if n is not None:

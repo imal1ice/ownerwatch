@@ -27,7 +27,7 @@ from web3.exceptions import Web3Exception
 
 from . import __version__
 from .alerts import redact
-from .probe import ROLES, ZERO, Node, ProbeRpcError, Prober, _dur, _pad, _sel, _word_addr, chain_name_for
+from .probe import EXPLORERS, ROLES, ZERO, Node, ProbeRpcError, Prober, _dur, _pad, _sel, _word_addr, chain_name_for
 from .safe import SafeQueueWatcher
 
 PIN_BEHIND = 5          # blocks behind the head: the nodes behind a load-balanced public RPC are not all at the tip
@@ -72,9 +72,6 @@ FEEDS = ("BASE_FEED_1()", "BASE_FEED_2()", "QUOTE_FEED_1()", "QUOTE_FEED_2()", "
 # Explorers with an Etherscan-style logs API and no key. Plain AccessControl does not list role members and free RPCs
 # keep little log history, so the RoleGranted index there supplies the accounts to test. Hints only: an account counts
 # as a holder when hasRole() says so at the pinned block, so a stale or partial index cannot add a holder.
-EXPLORERS = {1: ["https://eth.blockscout.com/api", "https://api.routescan.io/v2/network/mainnet/evm/1/etherscan/api"],
-             10: ["https://optimism.blockscout.com/api"], 100: ["https://gnosis.blockscout.com/api"], 137: ["https://polygon.blockscout.com/api"],
-             8453: ["https://base.blockscout.com/api"], 42161: ["https://arbitrum.blockscout.com/api"]}
 ROLE_GRANTED = "0x" + bytes(Web3.keccak(text="RoleGranted(bytes32,address,address)")).hex()
 KIND_LABEL = {"safe": "Safe", "legacy-multisig": "Multisig", "timelock": "Timelock", "legacy-timelock": "Timelock", "proxy": "Proxy", "access-manager": "AccessManager"}
 

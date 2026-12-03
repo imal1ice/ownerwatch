@@ -469,6 +469,38 @@ def test_an_access_managers_delay_per_holder_is_declared_and_checked(anvil, arti
     assert Checker(w3, **REPLAY).check(d)["summary"]["mismatch"] == 1     # only the manifest hash, which the edit broke
 
 
+# ---- when the logs cannot be replayed
+
+def test_role_holders_fall_back_to_an_explorer_and_say_so(anvil, artifacts, monkeypatch):  # noqa: F811
+    """The log endpoint serves ranges too narrow to replay. Holders then come from an explorer's list of grants, each
+    confirmed with hasRole: a revoked grant is dropped, and the output says where the list came from."""
+    from ownerwatch import probe
+    w3 = anvil
+    acct = w3.eth.accounts
+    rl = _deploy(w3, *artifacts["RoleLog"])
+    pool_admin, pauser = Web3.keccak(text="POOL_ADMIN"), Web3.keccak(text="PAUSER_ROLE")
+    for tx in (rl.functions.grantRole(pool_admin, acct[3]), rl.functions.grantRole(pauser, acct[4]), rl.functions.revokeRole(pauser, acct[4])):
+        _send(w3, tx)
+
+    def too_narrow(self, *a, **k):
+        raise probe.LogRangeTooNarrow("eth_getLogs on this RPC is limited to about 100 blocks a request")
+    monkeypatch.setattr(Prober, "_get_logs_split", too_narrow)
+    hx = lambda b: "0x" + bytes(b).hex()                          # noqa: E731
+    grants = {hx(bytes(32)): {acct[0]}, hx(pool_admin): {acct[3]}, hx(pauser): {acct[4]}}      # every grant ever, as an index lists them
+    monkeypatch.setattr(probe, "explorer_role_grants", lambda chain, addr, to_block: (grants, "explorer.test"))
+    d = draft(w3, [rl.address], "T", **REPLAY)
+    addr = {n["nodeId"]: n["address"] for n in d["nodes"]}
+    holders = {addr[p["controllerNodeId"]] for p in d["powers"] if p["kind"] == "ROLE"}
+    assert holders == {acct[0], acct[3]}                          # the revoked pauser is not a holder
+    assert "explorer.test" in d["scope"]["assumptions"][0] and "an index can miss a grant" in d["scope"]["assumptions"][0]
+    report = Checker(w3, **REPLAY).check(d)
+    assert report["summary"]["mismatch"] == 0 and report["undisclosed"] == []
+    assert "explorer.test" in report["scope"] and "confirmed with hasRole" in report["scope"]
+    monkeypatch.setattr(probe, "explorer_role_grants", lambda chain, addr, to_block: None)    # no explorer either: an error, not a guess
+    with pytest.raises(probe.LogRangeTooNarrow):
+        draft(w3, [rl.address], "T", **REPLAY)
+
+
 # ---- controllers a contract names through a getter of its own
 
 def test_named_controllers_are_declared_and_missed_when_left_out(anvil, artifacts):  # noqa: F811

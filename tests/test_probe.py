@@ -144,6 +144,53 @@ def test_get_logs_split_raises_on_non_range_error():
     assert len(eth.calls) == 1      # no pointless halving
 
 
+def test_get_logs_split_says_early_when_the_range_is_hopeless():
+    """An endpoint that serves 64 blocks a request cannot cover a million within any budget. That is known after a
+    handful of requests, and said then, with what to do about it."""
+    from ownerwatch.probe import LogRangeTooNarrow
+    eth = _FakeEth(limit=64)
+    p = Prober.__new__(Prober)
+    with pytest.raises(LogRangeTooNarrow, match="--logs-rpc") as e:
+        p._get_logs_split({"address": "0x0"}, 0, 1_000_000, w3=_FakeW3(eth))
+    assert "limited to about" in str(e.value) and "budget 2000" in str(e.value)
+    assert len(eth.calls) < 30                      # not two thousand
+
+
+def test_get_logs_split_halves_on_a_bare_http_400():
+    class Eth400(_FakeEth):
+        def get_logs(self, params):
+            if params["toBlock"] - params["fromBlock"] + 1 > self.limit:
+                self.calls.append((params["fromBlock"], params["toBlock"]))
+                raise ValueError("400 Client Error: Bad Request for url: https://rpc.example/")
+            return super().get_logs(params)
+    eth = Eth400(limit=1000, logs_at=[5, 9000])
+    p = Prober.__new__(Prober)
+    out = p._get_logs_split({"address": "0x0"}, 0, 9999, w3=_FakeW3(eth))
+    assert [l["blockNumber"] for l in out] == [5, 9000]
+
+
+def test_explorer_role_grants_reads_pages_and_returns_candidates(monkeypatch):
+    from ownerwatch import probe
+    role, a, b = "0x" + "ab" * 32, "0x" + "11" * 20, "0x" + "22" * 20
+    row = lambda who: {"topics": ["0x00", role, "0x" + who[2:].rjust(64, "0"), "0x" + "33".rjust(64, "0")]}   # noqa: E731
+    pages = {1: [row(a)] * 1000, 2: [row(b)]}
+
+    class R:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def json(self):
+            return {"result": self.rows}
+    monkeypatch.setattr(probe.requests, "get", lambda url, params=None, timeout=None: R(pages[params["page"]]))
+    monkeypatch.setattr(probe.time, "sleep", lambda s: None)
+    monkeypatch.setitem(probe.EXPLORERS, 31337, ["https://explorer.test/api"])
+    grants, host = probe.explorer_role_grants(31337, "0x" + "44" * 20, 100)
+    assert host == "explorer.test" and {k: sorted(x.lower() for x in v) for k, v in grants.items()} == {role: [a, b]}
+    monkeypatch.setattr(probe.requests, "get", lambda url, params=None, timeout=None: R("rate limited"))
+    assert probe.explorer_role_grants(31337, "0x" + "44" * 20, 100) is None            # no answer: nothing is made up
+    assert probe.explorer_role_grants(424242, "0x" + "44" * 20, 100) is None           # no explorer for this chain
+
+
 def test_get_logs_split_budget():
     eth = _FakeEth(limit=64)
     p = Prober.__new__(Prober)
