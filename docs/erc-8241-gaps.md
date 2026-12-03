@@ -29,6 +29,8 @@ It is written against the draft text in [ethereum/ERCs#1706](https://github.com/
 | 8 | A Diamond's facet set | One implementation address per component | `upgradeable: true` with no implementation, and an optional `facets` list on the component, held to `facetAddresses()` when present | A component whose code is a set of addresses. |
 | 9 | What the nonce and the manifest hash commit to | A monotonic nonce; a manifest hash | The hash covers the whole file, scope included; `diff` treats any changed file as needing a higher nonce | Whether scope, and the block a file was observed at, sit inside the commitment. Narrowing scope changes what "complete" means without changing a control path. |
 
+One more, which is a missing statement and not a missing fact: **immutability**. A component that cannot be upgraded can say so only by leaving the upgrade power out, which reads the same as forgetting it. ownerwatch accepts `immutable: true` on a component and tests it ([a positive immutability claim](erc-8241.md#a-positive-immutability-claim)); the draft has no field for it.
+
 Rows 1 to 3 share one shape: a number in the file is true and says less than it appears to. A delay without who can cancel, a threshold without what can bypass it, a count without who is counted.
 
 ## How this list was produced

@@ -469,6 +469,78 @@ def test_an_access_managers_delay_per_holder_is_declared_and_checked(anvil, arti
     assert Checker(w3, **REPLAY).check(d)["summary"]["mismatch"] == 1     # only the manifest hash, which the edit broke
 
 
+# ---- "immutable" as a claim the chain can refute
+
+def _immutable(w3, d):
+    d["components"][0]["immutable"] = True
+    d["protocol"]["manifestHash"] = manifest_hash(d)
+    [r] = [r for r in Checker(w3).check(d)["results"] if r["record"] == "component" and r["id"] == d["components"][0]["componentId"]]
+    return r
+
+
+def test_immutable_is_confirmed_on_plain_code_with_an_owner(anvil, artifacts):  # noqa: F811
+    """Immutable is about the code. A contract with an owner and nothing that can replace its code passes."""
+    w3 = anvil
+    own = _deploy(w3, *artifacts["SettableOwner"])
+    r = _immutable(w3, draft(w3, [own.address], "T"))
+    assert r["status"] == "ok" and "no delegatecall in the code" in r["detail"]
+    d = draft(w3, [own.address], "T", assert_immutable=True)
+    assert d["components"][0]["immutable"] is True and Checker(w3).check(d)["summary"]["mismatch"] == 0
+
+
+def test_immutable_is_refuted_by_every_upgrade_vector(anvil, artifacts, uups):  # noqa: F811
+    w3, proxy, impl = uups
+    r = _immutable(w3, draft(w3, [proxy.address], "T"))
+    assert r["status"] == "mismatch" and "an implementation behind a proxy slot" in r["detail"] and "declared both immutable and upgradeable" in r["detail"]
+    logic = _deploy(w3, *artifacts["SettableOwner"])
+    swap = _deploy(w3, *artifacts["TargetProxyLike"])
+    _send(w3, swap.functions.setTarget(logic.address))
+    assert "a logic contract swapped through setTarget(address)" in _immutable(w3, draft(w3, [swap.address], "T"))["detail"]
+    dia = _deploy(w3, *artifacts["DiamondLike"])
+    assert "a diamondCut facet" in _immutable(w3, draft(w3, [dia.address], "T"))["detail"]
+    entry = _deploy(w3, *artifacts["Admin"])                 # no proxy slot, but upgradeTo(address) is in its code
+    r = _immutable(w3, draft(w3, [entry.address], "T"))
+    assert r["status"] == "mismatch" and "an upgrade entry point in the code (upgradeTo(address))" in r["detail"]
+    redirect = _deploy(w3, *artifacts["DeprecatableLike"])      # code that never changes but can forward everything elsewhere
+    r = _immutable(w3, draft(w3, [redirect.address], "T"))
+    assert r["status"] == "mismatch" and "a redirect to another contract through deprecate(address)" in r["detail"]
+    for target in (proxy, swap, dia, entry, redirect):       # and a draft never asserts it there
+        assert "immutable" not in draft(w3, [target.address], "T", assert_immutable=True)["components"][0]
+
+
+def test_immutable_is_not_confirmed_when_the_code_delegates(anvil, artifacts):  # noqa: F811
+    """Fail closed: a delegatecall outside every pattern the probe knows may be an upgrade path. Not a mismatch, never ok."""
+    w3 = anvil
+    lib = _deploy(w3, *artifacts["DelegatingLike"])
+    r = _immutable(w3, draft(w3, [lib.address], "T"))
+    assert r["status"] == "unverifiable" and "DELEGATECALL outside any recognised proxy pattern" in r["detail"]
+    assert "immutable" not in draft(w3, [lib.address], "T", assert_immutable=True)["components"][0]
+
+
+def test_a_clone_is_as_immutable_as_its_target(anvil, artifacts):  # noqa: F811
+    w3 = anvil
+    maker = _deploy(w3, *artifacts["CloneMaker"])
+    fixed = _deploy(w3, *artifacts["SettableOwner"])
+    _send(w3, maker.functions.clone(fixed.address))
+    clone = maker.functions.last().call()
+    r = _immutable(w3, draft(w3, [clone], "T"))
+    assert r["status"] == "ok" and "EIP-1167 clone" in r["detail"]
+    w3.eth.default_block = "latest"                     # the check above pinned the provider to its block
+    delegating = _deploy(w3, *artifacts["DelegatingLike"])
+    _send(w3, maker.functions.clone(delegating.address))
+    r = _immutable(w3, draft(w3, [maker.functions.last().call()], "T"))
+    assert r["status"] == "unverifiable" and "clone target" in r["detail"]
+
+
+def test_delegatecall_is_read_as_an_instruction_not_as_a_byte():
+    from ownerwatch.disclosure import _delegates
+    assert _delegates(bytes.fromhex("6000f4")) is True                       # PUSH1 00, DELEGATECALL
+    assert _delegates(bytes.fromhex("60f400")) is False                      # 0xf4 is the PUSH1 argument
+    assert _delegates(bytes.fromhex("7f" + "f4" * 32 + "00")) is False       # inside PUSH32 data
+    meta = bytes([0xA2]) + bytes([0xF4]) * 10
+    assert _delegates(bytes.fromhex("6000") + meta + len(meta).to_bytes(2, "big")) is False     # in the metadata trailer
+
+
 # ---- a role with no getter still has a name
 
 def test_role_names_come_from_the_verified_source_when_there_is_no_getter(anvil, artifacts, monkeypatch):  # noqa: F811

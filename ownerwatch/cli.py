@@ -172,6 +172,8 @@ def main(argv: list[str] | None = None) -> int:
                          "who can schedule, execute and cancel on it")
     dd.add_argument("--previous", metavar="OLD", help="the version this draft follows: keep that file as it is when nothing but the "
                                                        "block changed, otherwise give the draft the next nonce")
+    dd.add_argument("--assert-immutable", action="store_true",
+                    help="write immutable: true on each component whose code shows no upgrade vector (the check then tests the claim)")
     dd.add_argument("--signers", action="store_true",
                     help="list each multisig's signer addresses on its node (controllers); check then fails when a signer changes")
     dc = dsub.add_parser("check", help="check an ERC-8241 disclosure (JSON) against chain state; exit 1 on any mismatch or undisclosed power")
@@ -228,7 +230,8 @@ def main(argv: list[str] | None = None) -> int:
         opts = dict(roles_from_logs=a.roles_from_logs, logs_w3=logs_w3, from_block=a.from_block)
         try:
             if a.dcmd == "draft":
-                d = draft(w3, a.addresses, a.name, a.block, expand_timelocks=a.expand_timelocks, signers=a.signers, **opts)
+                d = draft(w3, a.addresses, a.name, a.block, expand_timelocks=a.expand_timelocks, signers=a.signers,
+                          assert_immutable=a.assert_immutable, **opts)
                 if a.previous:
                     from .disclosure import next_version
                     previous = json.loads(Path(a.previous).read_text())

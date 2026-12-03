@@ -632,3 +632,24 @@ contract TwoStepOwnable {
     function acceptOwnership() external { require(msg.sender == pendingOwner, "pending"); owner = pendingOwner; pendingOwner = address(0); }
 }
 
+/// Code that delegates calls with no proxy pattern the probe knows: whatever `lib` holds runs in this contract's
+/// storage. An `immutable: true` claim on it cannot be confirmed from chain state, and must not be.
+contract DelegatingLike {
+    address public owner = msg.sender;
+    function run(address lib, bytes calldata data) external returns (bytes memory out) {
+        require(msg.sender == owner, "owner");
+        bool ok;
+        (ok, out) = lib.delegatecall(data);
+        require(ok, "call failed");
+    }
+}
+
+/// The oldest upgrade pattern: the token's code never changes, but deprecate() makes it forward every call to another
+/// contract. Read slot by slot it is not a proxy; an `immutable: true` claim on it must still be refuted.
+contract DeprecatableLike {
+    address public owner = msg.sender;
+    address public upgradedAddress;
+    bool public deprecated;
+    function deprecate(address a) external { require(msg.sender == owner, "owner"); deprecated = true; upgradedAddress = a; }
+}
+

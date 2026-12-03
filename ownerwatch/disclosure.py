@@ -42,6 +42,22 @@ def _a(x: str | None) -> str | None:
     return Web3.to_checksum_address(x) if x else None
 
 
+def _delegates(code: bytes) -> bool:
+    """Whether runtime code contains a DELEGATECALL instruction. PUSH data is skipped, and so is the compiler's
+    metadata trailer, both of which can hold the same byte without it being an instruction."""
+    if len(code) > 2:
+        n = int.from_bytes(code[-2:], "big")       # Solidity appends CBOR metadata and then its length
+        if 0 < n + 2 <= len(code) and code[-(n + 2)] in (0xA1, 0xA2, 0xA3, 0xA4):
+            code = code[:-(n + 2)]
+    i = 0
+    while i < len(code):
+        op = code[i]
+        if op == 0xF4:
+            return True
+        i += 1 + (op - 0x5F if 0x60 <= op <= 0x7F else 0)
+    return False
+
+
 _RECORDS = (("components", "componentId", "component"), ("nodes", "nodeId", "node"), ("powers", "powerId", "power"), ("edges", "edgeId", "edge"))
 
 
@@ -209,6 +225,47 @@ class Checker:
         self._sims[key] = res
         return res
 
+    def immutability(self, t, _depth: int = 0) -> tuple[str, str]:
+        """Whether a component's code can be replaced, for a disclosure that asserts `immutable: true`.
+
+        "mismatch" when the chain shows an upgrade vector: an ERC-1967 (or ZeppelinOS) implementation or admin slot, a
+        beacon, an upgradeTo/upgradeToAndCall entry point in the code, a setTarget-style swap, a deprecate(address)
+        redirect, or a diamondCut facet on a Diamond. "unverifiable" when the code delegates calls outside those patterns: an unrecognised proxy cannot be
+        ruled out from here, so the claim is not confirmed. "ok" only when none of that is found. It is about the code,
+        not about owners: an immutable contract can still have an owner who changes its settings."""
+        p = self.prober
+        vectors = []
+        if t.implementation and not t.upgrade_fn:
+            vectors.append(f"an implementation behind a proxy slot ({t.implementation})")
+        if t.upgrade_fn:
+            vectors.append(f"a logic contract swapped through {t.upgrade_fn}")
+        if t.beacon:
+            vectors.append(f"an upgrade beacon ({t.beacon})")
+        if t.proxy_admin and not (t.implementation or t.beacon or t.diamond):
+            vectors.append(f"an upgrade admin slot ({t.proxy_admin})")
+        cut = None
+        if t.diamond:
+            cut = _word_addr(p._call_args(t.address, "facetAddress(bytes4)", DIAMONDCUT_SELECTOR + bytes(28)) or b"")
+            if cut and cut != ZERO:
+                vectors.append(f"a diamondCut facet ({cut})")
+        fn = next((f for f in UPGRADE_FNS if p._present(t, f)), None)
+        if fn:
+            vectors.append(f"an upgrade entry point in the code ({fn})")
+        # the oldest upgrade pattern of all: the code stays, and deprecate(address) makes it forward every call elsewhere
+        if p._present(t, "deprecate(address)") and p._call(t.address, "upgradedAddress()") is not None:
+            vectors.append("a redirect to another contract through deprecate(address)")
+        if vectors:
+            return "mismatch", "declared immutable, but the chain shows " + "; ".join(vectors)
+        if t.clone_of and _depth < 3:      # an EIP-1167 clone runs a fixed target: it is as immutable as that target
+            status, why = self.immutability(self._node(t.clone_of), _depth + 1)
+            return status, (f"an EIP-1167 clone of {t.clone_of}, and no upgrade vector there either" if status == "ok"
+                            else f"its EIP-1167 clone target {t.clone_of}: {why}")
+        if not t.diamond and _delegates(p._code(t.address)):
+            return "unverifiable", ("declared immutable: no known upgrade vector, but the code contains DELEGATECALL outside any "
+                                    "recognised proxy pattern, so an upgrade path cannot be ruled out from chain state")
+        return "ok", ("immutable: no implementation, admin or beacon slot, no upgrade entry point, no diamondCut facet"
+                      + ("" if t.diamond else " and no delegatecall in the code"))
+
     def _role_names(self, addr: str) -> dict[str, str]:
         """Role name -> hash for one contract: the common roles, plus the contract's own bytes32 getters
         (POOL_ADMIN_ROLE() and the like) from its verified ABI."""
@@ -353,6 +410,15 @@ class Checker:
                 problems.append(f"upgradeable declared {c['upgradeable']}, on-chain {upgradeable}")
             if c.get("implementation") and _a(c["implementation"]) != obs.implementation:
                 problems.append(f"implementation declared {c['implementation']}, on-chain {obs.implementation}")
+            immutable_note = None
+            if c.get("immutable") is True:      # a positive claim, tested instead of inferred from the absence of an upgrade power
+                if c.get("upgradeable") is True:
+                    problems.append("declared both immutable and upgradeable")
+                status, why = self.immutability(obs)
+                if status == "mismatch":
+                    problems.append(why)
+                else:
+                    immutable_note = (status, why)
             if "facets" in c:      # a Diamond's code is a set of addresses, not one implementation
                 declared_f, onchain_f = {_a(x) for x in c["facets"]}, set(obs.facets)
                 if declared_f != onchain_f:
@@ -370,6 +436,13 @@ class Checker:
             unnamed_msg = self._unnamed_why(obs, "component")
             ok_msg = ("address, upgradeability and implementation match; the upgrade authority is in code and was settled by simulation"
                       if simulated else "address, upgradeability and admin match")
+            if immutable_note and not problems:
+                unverifiable = (unnamed and not simulated) or immutable_note[0] == "unverifiable"
+                self._add("component", cid, "unverifiable" if unverifiable else "ok",
+                          immutable_note[1] if immutable_note[0] == "unverifiable" or not unnamed else unnamed_msg,
+                          {k: c.get(k) for k in ("upgradeable", "implementation", "adminNodeId", "immutable")},
+                          {"upgradeable": upgradeable, "implementation": obs.implementation, "upgradeAdmin": obs.proxy_admin})
+                continue
             self._add("component", cid, "mismatch" if problems else ("unverifiable" if unnamed and not simulated else "ok"),
                       "; ".join(problems) or (unnamed_msg if unnamed and not simulated else ok_msg),
                       {k: c.get(k) for k in ("upgradeable", "implementation", "adminNodeId")},
@@ -546,7 +619,7 @@ class Checker:
 
 def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, roles_from_logs: bool = False,
           logs_w3: Web3 | None = None, from_block: int | None = None, expand_timelocks: bool = True,
-          signers: bool = False) -> dict:
+          signers: bool = False, assert_immutable: bool = False) -> dict:
     """A starting disclosure from chain state: one component per address, one node per controller, the powers seen.
 
     A timelock that controls a component becomes a component itself (unless expand_timelocks is off), with whoever
@@ -588,6 +661,8 @@ def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, r
                            "controllerNodeId": nid(r.proxy_admin)})
         if r.diamond and r.facets:
             comp["facets"] = sorted(r.facets, key=str.lower)
+        if assert_immutable and ck.immutability(r)[0] == "ok":
+            comp["immutable"] = True       # only where the check itself would confirm it
         owner = ck._owner(r)
         if owner:
             powers.append({"powerId": f"ownership-{cid}", "kind": "OWNERSHIP", "enabled": True, "target": cid,
