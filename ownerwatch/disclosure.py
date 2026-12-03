@@ -12,6 +12,7 @@ The JSON form of the records is documented in docs/erc-8241.md.
 from __future__ import annotations
 
 import json
+import re
 
 from eth_abi import encode as abi_encode
 from web3 import Web3
@@ -23,7 +24,10 @@ NODE_TYPES = {"eoa": "EOA", "safe": "MULTISIG", "legacy-multisig": "MULTISIG", "
               "proxy": "CONTRACT", "contract": "CONTRACT", "aragon-app": "CONTRACT", "access-manager": "CONTRACT"}
 TIMELOCK_KINDS = ("timelock", "legacy-timelock")
 # PowerKinds chain state can settle. Anything else is reported as unverifiable, never as ok.
-VERIFIABLE = {"UPGRADE", "OWNERSHIP", "PENDING_OWNERSHIP", "ROLE"}
+VERIFIABLE = {"UPGRADE", "OWNERSHIP", "PENDING_OWNERSHIP", "ROLE", "NAMED", "WARD"}
+# NAMED: an address a contract names through a getter of its own -- admin(), curator(), guardian(), dao() and the like.
+# The power says which getter, and the check calls it. WARD: Maker-style auth, wards(address) == 1.
+_GETTER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\(\)$")
 # Edge kinds chain state can settle: who owns or upgrades a node, and what is attached to a multisig -- a module, which
 # can execute from it without its signers, and a transaction guard, which can revert whatever they sign.
 EDGE_KINDS = ("OWNER_OF", "UPGRADE_ADMIN_OF", "MODULE_OF", "GUARD_OF")
@@ -169,6 +173,18 @@ class Checker:
     def _modules(self, t) -> list[str]:
         """Modules enabled on a node: a Safe's, or those of a Zodiac modifier (a Delay, say), which lists them the same way."""
         return t.safe_modules if t.kind == "safe" else ([] if t.kind == "eoa" else self.prober._safe_modules(t.address))
+
+    def named_controllers(self, t) -> list[tuple[str, str]]:
+        """(getter, address) for every controller a contract names through a getter of its own and the probe read:
+        admin() or getAdmin() when it is not the upgrade admin or the owner, the named roles (curator(), guardian(),
+        fundsHolder(), ...), dao() and emergency(). Left out of a disclosure, these are control nobody declared."""
+        out = []
+        taken = {t.proxy_admin, self._owner(t)}
+        if t.admin and t.admin not in taken and t.admin != t.address:
+            out.append((t.admin_getter, t.admin))
+        out += [(label.split(" ")[0], a) for label, a in t.named.items()]
+        out += [(g, a) for g, a in (("dao()", t.dao), ("emergency()", t.emergency)) if a]
+        return [(g, a) for g, a in out if a and a != t.address]
 
     @staticmethod
     def _unnamed(t) -> bool:
@@ -493,6 +509,17 @@ class Checker:
             elif kind == "PENDING_OWNERSHIP":     # a two-step transfer in flight: this account can take ownership by accepting
                 obs, key = target.pending_owner, ("PENDING_OWNERSHIP", target.address, None)
                 ok = ctl == obs
+            elif kind == "NAMED":                 # the contract names this controller itself: call the getter the power gives
+                getter = str(p.get("getter") or "")
+                if not _GETTER.match(getter):
+                    self._add("power", pid, "unverifiable", "a NAMED power needs a getter such as admin() or curator()")
+                    continue
+                obs, key = self.prober._addr(target.address, getter), ("NAMED", target.address, getter)
+                ok = ctl == obs
+            elif kind == "WARD":                  # Maker-style auth: wards(address) is 1 for an authorised caller
+                r = self.prober._call_args(target.address, "wards(address)", bytes(12) + bytes.fromhex(ctl[2:]))
+                obs, key = bool(r and int.from_bytes(r[:32], "big") == 1), ("WARD", target.address, None)
+                ok = obs is True
             else:
                 role = p.get("role") or "DEFAULT_ADMIN_ROLE"
                 manager = self._am_of(target)
@@ -555,6 +582,8 @@ class Checker:
                 seen.append(("OWNERSHIP", None, self._owner(t)))
             if t.pending_owner:
                 seen.append(("PENDING_OWNERSHIP", None, t.pending_owner))
+            seen += [("NAMED", getter, a) for getter, a in self.named_controllers(t)]
+            seen += [("WARD", None, w) for w in t.wards]
             for h, holders in self.observed_roles(t).items():
                 seen += [("ROLE", h, x) for x in holders]
             for rid, holders in self.observed_am_roles(t).items():
@@ -609,10 +638,12 @@ class Checker:
         return {"block": self.block, "blockHash": "0x" + bytes(block["hash"]).hex(), "chainId": self.w3.eth.chain_id,
                 "nonce": d.get("nonce"), "summary": summary, "results": self.results, "undisclosed": undisclosed,
                 "outOfScope": out_of_scope, **({"changes": changes} if changes is not None else {}),
-                "scope": ("completeness is checked over the declared components only, for upgrade admins, owner() and every "
+                "scope": ("completeness is checked over the declared components only, for upgrade admins, owner(), a pending owner, "
+                          "controllers named by getter (admin(), curator(), guardian(), dao(), ...) and every "
                           "AccessControl role holder replayed from RoleGranted/RoleRevoked logs up to the pinned block"
                           if self.roles_from_logs else
-                          "completeness is checked over the declared components only, for upgrade admins, owner() and the "
+                          "completeness is checked over the declared components only, for upgrade admins, owner(), a pending owner, "
+                          "controllers named by getter (admin(), curator(), guardian(), dao(), ...) and the "
                           "roles ownerwatch tests (" + ", ".join(ROLES) + ") held by addresses the disclosure or the chain "
                           "names; replay role logs for every holder")}
 
@@ -667,6 +698,12 @@ def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, r
         if owner:
             powers.append({"powerId": f"ownership-{cid}", "kind": "OWNERSHIP", "enabled": True, "target": cid,
                            "controllerNodeId": nid(owner)})
+        for getter, a in ck.named_controllers(r):      # whoever the contract names through a getter of its own
+            powers.append({"powerId": f"{getter[:-2].lower()}-{cid}", "kind": "NAMED", "getter": getter, "enabled": True, "target": cid,
+                           "controllerNodeId": nid(a)})
+        for w in r.wards:                               # Maker-style auth
+            powers.append({"powerId": f"ward-{cid}-{w[2:].lower()}", "kind": "WARD", "enabled": True, "target": cid,
+                           "controllerNodeId": nid(w)})
         if r.pending_owner:     # named as the next owner and able to accept: control with a date attached
             powers.append({"powerId": f"pending-ownership-{cid}", "kind": "PENDING_OWNERSHIP", "enabled": True, "target": cid,
                            "controllerNodeId": nid(r.pending_owner)})

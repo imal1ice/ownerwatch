@@ -469,6 +469,67 @@ def test_an_access_managers_delay_per_holder_is_declared_and_checked(anvil, arti
     assert Checker(w3, **REPLAY).check(d)["summary"]["mismatch"] == 1     # only the manifest hash, which the edit broke
 
 
+# ---- controllers a contract names through a getter of its own
+
+def test_named_controllers_are_declared_and_missed_when_left_out(anvil, artifacts):  # noqa: F811
+    """curator() and fundsHolder() are control the contract itself points at. A draft that listed only the owner checked
+    clean and said nothing about them."""
+    w3 = anvil
+    vault = _deploy(w3, *artifacts["FundsLike"])
+    holder, curator = w3.eth.accounts[5], w3.eth.accounts[6]
+    _send(w3, vault.functions.set(holder, curator))
+    d = draft(w3, [vault.address], "T")
+    addr = {n["nodeId"]: n["address"] for n in d["nodes"]}
+    named = {p["getter"]: addr[p["controllerNodeId"]] for p in d["powers"] if p["kind"] == "NAMED"}
+    assert named == {"fundsHolder()": holder, "curator()": curator}
+    report = Checker(w3).check(d)
+    assert report["summary"]["mismatch"] == 0 and report["undisclosed"] == []
+    only_owner = {**d, "powers": [p for p in d["powers"] if p["kind"] != "NAMED"]}
+    missing = Checker(w3).check(only_owner)["undisclosed"]
+    assert {(u["kind"], u["role"], u["holder"]) for u in missing} == {("NAMED", "fundsHolder()", holder), ("NAMED", "curator()", curator)}
+    _send(w3, vault.functions.set(holder, w3.eth.accounts[7]))          # the curator changes: the file is stale
+    report = Checker(w3).check(d)
+    bad = [r for r in report["results"] if r["status"] == "mismatch" and r["record"] == "power"]
+    assert len(bad) == 1 and "NAMED over" in bad[0]["detail"]
+
+
+def test_dao_and_emergency_admins_are_declared(anvil, artifacts):  # noqa: F811
+    w3 = anvil
+    c = _deploy(w3, *artifacts["CurveAdminLike"])
+    _send(w3, c.functions.set(w3.eth.accounts[3], w3.eth.accounts[4]))
+    d = draft(w3, [c.address], "T")
+    assert sorted(p["getter"] for p in d["powers"] if p["kind"] == "NAMED") == ["dao()", "emergency()"]
+    assert Checker(w3).check(d)["undisclosed"] == []
+
+
+def test_a_ward_is_declared_and_checked(anvil, artifacts):  # noqa: F811
+    from ownerwatch.probe import SKY_PAUSE_PROXY
+    w3 = anvil
+    c = _deploy(w3, *artifacts["WardsLike"])
+    assert [p["kind"] for p in draft(w3, [c.address], "T")["powers"]] == []          # nobody authorised yet
+    _send(w3, c.functions.rely(SKY_PAUSE_PROXY))
+    d = draft(w3, [c.address], "T")
+    [ward] = [p for p in d["powers"] if p["kind"] == "WARD"]
+    assert next(n["address"] for n in d["nodes"] if n["nodeId"] == ward["controllerNodeId"]) == SKY_PAUSE_PROXY
+    assert Checker(w3).check(d)["summary"]["mismatch"] == 0
+    d["powers"] = []
+    assert [(u["kind"], u["holder"]) for u in Checker(w3).check(d)["undisclosed"]] == [("WARD", SKY_PAUSE_PROXY)]
+
+
+def test_a_named_power_can_point_at_any_getter_and_needs_a_real_one(anvil, artifacts):  # noqa: F811
+    """The file names the getter, the check calls it: a role ownerwatch has never heard of is still checkable."""
+    w3 = anvil
+    c = _deploy(w3, *artifacts["CurveAdminLike"])
+    _send(w3, c.functions.set(w3.eth.accounts[3], w3.eth.accounts[4]))
+    d = draft(w3, [c.address], "T")
+    power = next(p for p in d["powers"] if p["getter"] == "dao()")
+    power["getter"] = "emergency()"                        # points at the other getter: the declared holder is wrong for it
+    assert any(r["id"] == power["powerId"] and r["status"] == "mismatch" for r in Checker(w3).check(d)["results"])
+    power["getter"] = "dao() or 1=1"
+    [r] = [r for r in Checker(w3).check(d)["results"] if r["id"] == power["powerId"]]
+    assert r["status"] == "unverifiable" and "needs a getter" in r["detail"]
+
+
 # ---- "immutable" as a claim the chain can refute
 
 def _immutable(w3, d):
