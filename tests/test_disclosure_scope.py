@@ -534,6 +534,23 @@ def test_dao_and_emergency_admins_are_declared(anvil, artifacts):  # noqa: F811
     assert Checker(w3).check(d)["undisclosed"] == []
 
 
+def test_an_authorizer_and_a_kernel_are_declared(anvil, artifacts):  # noqa: F811
+    """A Balancer-style vault answers to its authorizer and an Aragon app to its kernel: both are named by a getter."""
+    w3 = anvil
+    auth = _deploy(w3, *artifacts["EnumerableAuthorizer"])
+    vault = _deploy(w3, *artifacts["VaultLike"])
+    _send(w3, vault.functions.setAuthorizer(auth.address))
+    d = draft(w3, [vault.address], "T")
+    [p] = [p for p in d["powers"] if p["kind"] == "NAMED"]
+    assert p["getter"] == "getAuthorizer()" and next(n["address"] for n in d["nodes"] if n["nodeId"] == p["controllerNodeId"]) == auth.address
+    assert Checker(w3).check(d)["undisclosed"] == []
+    assert [(u["kind"], u["role"]) for u in Checker(w3).check({**d, "powers": []})["undisclosed"]] == [("NAMED", "getAuthorizer()")]
+    app = _deploy(w3, *artifacts["AragonAppLike"])
+    d = draft(w3, [app.address], "T")
+    assert [p["getter"] for p in d["powers"] if p["kind"] == "NAMED"] == ["kernel()"]
+    assert Checker(w3).check(d)["summary"]["mismatch"] == 0
+
+
 def test_a_ward_is_declared_and_checked(anvil, artifacts):  # noqa: F811
     from ownerwatch.probe import SKY_PAUSE_PROXY
     w3 = anvil

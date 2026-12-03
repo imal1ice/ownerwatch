@@ -186,13 +186,16 @@ class Checker:
     def named_controllers(self, t) -> list[tuple[str, str]]:
         """(getter, address) for every controller a contract names through a getter of its own and the probe read:
         admin() or getAdmin() when it is not the upgrade admin or the owner, the named roles (curator(), guardian(),
-        fundsHolder(), ...), dao() and emergency(). Left out of a disclosure, these are control nobody declared."""
+        fundsHolder(), ...), dao() and emergency(), an Aragon app's kernel() and a Balancer-style getAuthorizer(). Left
+        out of a disclosure, these are control nobody declared."""
         out = []
         taken = {t.proxy_admin, self._owner(t)}
         if t.admin and t.admin not in taken and t.admin != t.address:
             out.append((t.admin_getter, t.admin))
         out += [(label.split(" ")[0], a) for label, a in t.named.items()]
-        out += [(g, a) for g, a in (("dao()", t.dao), ("emergency()", t.emergency)) if a]
+        out += [(g, a) for g, a in (("dao()", t.dao), ("emergency()", t.emergency), ("kernel()", t.kernel)) if a]
+        if t.authorizer:      # a Balancer-style vault: the getter may name a wrapper, and it is the getter's own answer that is declared
+            out.append(("getAuthorizer()", self.prober._addr(t.address, "getAuthorizer()")))
         return [(g, a) for g, a in out if a and a != t.address]
 
     @staticmethod
