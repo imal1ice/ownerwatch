@@ -469,6 +469,55 @@ def test_an_access_managers_delay_per_holder_is_declared_and_checked(anvil, arti
     assert Checker(w3, **REPLAY).check(d)["summary"]["mismatch"] == 1     # only the manifest hash, which the edit broke
 
 
+# ---- a governor is not just a contract
+
+def test_a_governor_is_typed_with_its_voting_parameters(anvil, artifacts):  # noqa: F811
+    """The proposer on a timelock is a governor: proposals pass by vote, after a delay and a voting period. Drafted as a
+    plain contract node, that reads the same as any contract holding the proposer role."""
+    w3 = anvil
+    gov = _deploy(w3, *artifacts["GovernorLike"])
+    tl = _deploy(w3, *artifacts["RoleTimelockLike"])
+    _send(w3, tl.functions.grantRole(PROPOSER, gov.address))
+    owned = _deploy(w3, *artifacts["SettableOwner"])
+    _send(w3, owned.functions.setOwner(tl.address))
+    n = Prober(w3).probe(gov.address)
+    assert (n.voting_delay, n.voting_period, n.proposal_threshold, n.voting_clock) == (7200, 50400, 1000 * 10**18, "blocknumber")
+    assert "governor votingDelay=7200 blocks" in describe(n)
+    d = draft(w3, [owned.address], "T", **REPLAY)
+    node = next(x for x in d["nodes"] if x["address"] == gov.address)
+    assert node["type"] == "GOVERNOR" and node["nodeId"].startswith("governor-")
+    assert (node["votingDelay"], node["votingPeriod"], node["votingClock"], node["proposalThreshold"]) == (7200, 50400, "blocknumber", str(1000 * 10**18))
+    assert Checker(w3, **REPLAY).check(d)["summary"]["mismatch"] == 0
+    _send(w3, gov.functions.setVotingPeriod(100))                       # the vote gets much shorter: the file is stale
+    [r] = [r for r in Checker(w3, **REPLAY).check(d)["results"] if r["record"] == "node" and r["id"] == node["nodeId"]]
+    assert r["status"] == "mismatch" and "votingPeriod declared 50400, on-chain 100" in r["detail"]
+
+
+def test_governor_is_a_claim_and_contract_is_not_wrong(anvil, artifacts):  # noqa: F811
+    w3 = anvil
+    gov = _deploy(w3, *artifacts["GovernorLike"])
+    plain = _deploy(w3, *artifacts["SettableOwner"])
+    owned = _deploy(w3, *artifacts["SettableOwner"])
+    _send(w3, owned.functions.setOwner(gov.address))
+    d = draft(w3, [owned.address], "T")
+    node = next(x for x in d["nodes"] if x["address"] == gov.address)
+    older = {**node, "type": "CONTRACT"}                              # how a file drafted before this named it
+    for k in ("votingDelay", "votingPeriod", "votingClock", "proposalThreshold"):
+        older.pop(k)
+    d["nodes"] = [older if x is node else x for x in d["nodes"]]
+    [r] = [r for r in Checker(w3).check(d)["results"] if r["record"] == "node" and r["id"] == node["nodeId"]]
+    assert r["status"] == "ok"                                        # a governor is a contract: the older file is still right
+    d["nodes"].append({"nodeId": "claimed", "type": "GOVERNOR", "address": plain.address})
+    [r] = [r for r in Checker(w3).check(d)["results"] if r["id"] == "claimed"]
+    assert r["status"] == "unverifiable" and "not confirmed as a governor" in r["detail"]
+
+
+def test_a_fallback_that_answers_everything_is_not_a_governor(anvil, artifacts):  # noqa: F811
+    w3 = anvil
+    junk = _deploy(w3, *artifacts["CatchAll"])
+    assert Prober(w3).probe(junk.address).voting_period is None
+
+
 # ---- when the logs cannot be replayed
 
 def test_role_holders_fall_back_to_an_explorer_and_say_so(anvil, artifacts, monkeypatch):  # noqa: F811

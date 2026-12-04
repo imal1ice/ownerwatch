@@ -653,3 +653,11 @@ contract DeprecatableLike {
     function deprecate(address a) external { require(msg.sender == owner, "owner"); deprecated = true; upgradedAddress = a; }
 }
 
+/// A governor as the probe recognises one: it names its voting delay, voting period and proposal threshold.
+contract GovernorLike {
+    uint256 public votingDelay = 7200;
+    uint256 public votingPeriod = 50400;
+    uint256 public proposalThreshold = 1000 ether;
+    function setVotingPeriod(uint256 p) external { votingPeriod = p; }
+}
+

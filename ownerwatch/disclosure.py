@@ -47,6 +47,19 @@ def _a(x: str | None) -> str | None:
     return Web3.to_checksum_address(x) if x else None
 
 
+def node_type(n) -> str:
+    """The ERC-8241 node type of a probed address. A governor is told apart by how it answers, not by its kind: it is a
+    contract or a proxy that names its voting delay, voting period and proposal threshold."""
+    if n.voting_period is not None:
+        return "GOVERNOR"
+    return NODE_TYPES.get(n.kind, n.kind.upper())
+
+
+def _governor_params(n) -> dict:
+    return {"votingDelay": n.voting_delay, "votingPeriod": n.voting_period, "votingClock": n.voting_clock,
+            "proposalThreshold": str(n.proposal_threshold)}      # a string: token amounts outgrow what JSON readers keep exact
+
+
 def _delegates(code: bytes) -> bool:
     """Whether runtime code contains a DELEGATECALL instruction. PUSH data is skipped, and so is the compiler's
     metadata trailer, both of which can hold the same byte without it being an instruction."""
@@ -403,12 +416,17 @@ class Checker:
                 self._add("node", nid, "unverifiable", "no address binding")
                 continue
             obs = self._node(_a(n["address"]))
-            t_obs = NODE_TYPES.get(obs.kind, obs.kind.upper())
+            t_obs = node_type(obs)
             problems = []
-            if n.get("type") and n["type"].upper() not in (t_obs, "GOVERNOR" if t_obs == "CONTRACT" else t_obs):
+            declared_t = (n.get("type") or "").upper()
+            # a governor is a contract too, so a file that calls one CONTRACT is not wrong. The other way round is a claim:
+            # GOVERNOR on something that does not answer like one is not confirmed, and no longer passes as ok
+            unconfirmed_governor = declared_t == "GOVERNOR" and t_obs == "CONTRACT"
+            if declared_t and declared_t != t_obs and not unconfirmed_governor and not (declared_t == "CONTRACT" and t_obs == "GOVERNOR"):
                 problems.append(f"declared {n['type']}, on-chain {t_obs}")
             observed = {"threshold": obs.safe_threshold, "controllerCount": len(obs.safe_owners) if obs.kind in MULTISIG_KINDS else None,
-                        "delay": obs.delay if obs.kind in TIMELOCK_KINDS else None}
+                        "delay": obs.delay if obs.kind in TIMELOCK_KINDS else None,
+                        **(_governor_params(obs) if t_obs == "GOVERNOR" else {})}
             for key, val in observed.items():
                 if key in n and n[key] != val:
                     problems.append(f"{key} declared {n[key]}, on-chain {val}")
@@ -423,6 +441,10 @@ class Checker:
                             f"{what} {', '.join(sorted(xs))}" for what, xs in (("on-chain, not declared:", onchain - declared),
                                                                            ("declared, not on-chain:", declared - onchain)) if xs))
                     observed["controllers"] = sorted(onchain, key=str.lower)
+            if unconfirmed_governor and not problems:
+                self._add("node", nid, "unverifiable", f"declared GOVERNOR, but {n['address']} does not answer votingDelay(), votingPeriod() "
+                          "and proposalThreshold(): not confirmed as a governor", {"type": n.get("type")}, {"type": t_obs})
+                continue
             self._add("node", nid, "mismatch" if problems else "ok", "; ".join(problems) or f"{t_obs} at {n['address']}",
                       {k: n.get(k) for k in ("type", *observed) if k in n}, {"type": t_obs, **{k: v for k, v in observed.items() if v is not None}})
 
@@ -606,7 +628,7 @@ class Checker:
                 if holder and (kind, t.address, role, holder) not in declared_keys:
                     undisclosed.append({"component": cid, "kind": kind, "role": self._role_label(t.address, role) if role else None,
                                         "holder": holder,
-                                        "holderType": "ANYONE" if holder == ZERO else NODE_TYPES.get(self._node(holder).kind, "?")})
+                                        "holderType": "ANYONE" if holder == ZERO else node_type(self._node(holder))})
         # A timelock the disclosure leans on but does not declare as a component: its delay is checked on the node, yet
         # who can schedule, execute and cancel on it is outside the completeness above. The file can check clean while one
         # key holds all three, so each such timelock is named here with what the chain shows on it.
@@ -619,11 +641,11 @@ class Checker:
             t = self._node(addr)
             if t.kind not in TIMELOCK_KINDS:
                 continue
-            holders = [{"role": self._role_label(t.address, h), "holder": x, "holderType": "ANYONE" if x == ZERO else NODE_TYPES.get(self._node(x).kind, "?")}
+            holders = [{"role": self._role_label(t.address, h), "holder": x, "holderType": "ANYONE" if x == ZERO else node_type(self._node(x))}
                        for h, hs in self.observed_roles(t).items() for x in hs]
             if self._owner(t):
                 holders.append({"role": "admin()" if t.kind == "legacy-timelock" else "owner()", "holder": self._owner(t),
-                                "holderType": NODE_TYPES.get(self._node(self._owner(t)).kind, "?")})
+                                "holderType": node_type(self._node(self._owner(t)))})
             out_of_scope.append({"node": nid, "address": addr, "type": "TIMELOCK", "delay": t.delay, "observed": holders,
                                  "complete": bool(self.roles_from_logs) or not self.prober._supports_access_control(addr)})
         # A multisig's threshold says how many signers must agree. A module enabled on it executes without them, and a
@@ -638,10 +660,10 @@ class Checker:
             t = self._node(addr) if addr else None
             if t is None or t.kind != "safe":
                 continue
-            missing = [{"role": "module", "holder": m, "holderType": NODE_TYPES.get(self._node(m).kind, "?")}
+            missing = [{"role": "module", "holder": m, "holderType": node_type(self._node(m))}
                        for m in t.safe_modules if m not in edges_to.get(("MODULE_OF", addr), set())]
             if t.safe_guard and t.safe_guard not in edges_to.get(("GUARD_OF", addr), set()):
-                missing.append({"role": "guard", "holder": t.safe_guard, "holderType": NODE_TYPES.get(self._node(t.safe_guard).kind, "?")})
+                missing.append({"role": "guard", "holder": t.safe_guard, "holderType": node_type(self._node(t.safe_guard))})
             if missing:
                 out_of_scope.append({"node": nid, "address": addr, "type": "MULTISIG", "threshold": t.safe_threshold,
                                      "controllerCount": len(t.safe_owners), "observed": missing, "complete": True})
@@ -683,9 +705,11 @@ def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, r
                                         "description": "the zero address: a role granted to it is open to every caller"})
             return "anyone"
         n = p.seen.get(addr) or p.probe(addr)
-        key = f"{NODE_TYPES.get(n.kind, 'CONTRACT').lower()}-{addr[2:].lower()}"   # whole address: vanity prefixes collide
+        key = f"{node_type(n).lower()}-{addr[2:].lower()}"   # whole address: vanity prefixes collide
         if key not in nodes:
-            nodes[key] = {"nodeId": key, "type": NODE_TYPES.get(n.kind, "CONTRACT"), "address": addr}
+            nodes[key] = {"nodeId": key, "type": node_type(n), "address": addr}
+            if n.voting_period is not None:
+                nodes[key].update(_governor_params(n))
             if n.kind in MULTISIG_KINDS:
                 nodes[key].update(threshold=n.safe_threshold, controllerCount=len(n.safe_owners))
                 if signers:

@@ -297,6 +297,11 @@ class Node:
     safe_modules: list[str] = field(default_factory=list)   # modules execute without the signers
     safe_guard: str | None = None       # Safe transaction guard: runs on every tx and can revert it
     delay: int | None = None
+    # a governor (OpenZeppelin Governor, GovernorBravo): proposals pass by vote. Set only when all three getters answer.
+    voting_delay: int | None = None        # between a proposal and the start of voting, in the governor's clock
+    voting_period: int | None = None       # how long voting stays open
+    proposal_threshold: int | None = None  # votes needed to propose, in the token's smallest unit
+    voting_clock: str | None = None        # "blocknumber" or "timestamp": the unit of the two durations
     paused: bool | None = None
     roles: dict[str, list[str]] = field(default_factory=dict)   # role name -> holders found among probed addresses
     kernel: str | None = None           # Aragon app: the DAO kernel whose ACL grants upgrades and permissions
@@ -1154,6 +1159,22 @@ class Prober:
                 self._prove_proposer(n)
 
     # ---- probe ----
+    def _governor(self, n: Node) -> None:
+        """A governor names how its votes work: votingDelay(), votingPeriod() and proposalThreshold(). All three have to
+        answer with one word each and the period has to be positive; a fallback that answers everything does not pass
+        (it answers an unknown selector too). The durations are in blocks unless CLOCK_MODE() says timestamps."""
+        res = self._batch_calls([(n.address, _sel(s)) for s in ("votingDelay()", "votingPeriod()", "proposalThreshold()")]
+                                + [(n.address, bytes.fromhex("0badc0de"))])
+        delay, period, threshold, junk = res
+        if junk is not None or any(r is None or len(r) != 32 for r in (delay, period, threshold)):
+            return
+        if int.from_bytes(period, "big") == 0 or int.from_bytes(delay, "big") > 2**48 or int.from_bytes(period, "big") > 2**48:
+            return
+        n.voting_delay, n.voting_period = int.from_bytes(delay, "big"), int.from_bytes(period, "big")
+        n.proposal_threshold = int.from_bytes(threshold, "big")
+        mode = self._call(n.address, "CLOCK_MODE()")
+        n.voting_clock = "timestamp" if mode and b"timestamp" in mode else "blocknumber"
+
     def _target_proxy(self, n: Node, code: bytes) -> None:
         """A proxy that keeps its logic contract in a variable and swaps it with one call -- target()/setTarget(address),
         Synthetix's Proxy and its copies. No ERC-1967 slot names the logic contract or who may replace it, so read from
@@ -1332,6 +1353,8 @@ class Prober:
         n.pending_owner = self._addr(address, "pendingOwner()")
         if n.kind == "contract":
             self._target_proxy(n, code)
+        if n.kind in ("proxy", "contract"):
+            self._governor(n)
         if n.kind in ("proxy", "contract") and not n.implementation and not n.beacon:
             facets = self._diamond_facets(address)
             if facets:
@@ -1472,6 +1495,9 @@ def describe(n: Node) -> str:
         bits.append(f"modules={','.join(n.safe_modules)}")
     if n.delay is not None:
         bits.append(f"delay={n.delay}s")
+    if n.voting_period is not None:
+        unit = "s" if n.voting_clock == "timestamp" else " blocks"
+        bits.append(f"governor votingDelay={n.voting_delay}{unit} votingPeriod={n.voting_period}{unit} proposalThreshold={n.proposal_threshold}")
     if n.paused is not None:
         bits.append(f"paused={n.paused}")
     if n.open_executor is not None:
@@ -1526,7 +1552,8 @@ def fact_lines(prober: Prober, chain_name: str) -> list[str]:
                                       ("owner", n.owner), ("pending_owner", n.pending_owner), ("admin", n.admin), ("clone_of", n.clone_of),
                                       ("authority", n.authority), ("kernel", n.kernel), ("authorizer", n.authorizer), ("dao", n.dao),
                                       ("emergency", n.emergency), ("delegate", n.delegate), ("threshold", n.safe_threshold),
-                                      ("guard", n.safe_guard), ("delay", n.delay)) if v is not None]
+                                      ("guard", n.safe_guard), ("delay", n.delay), ("voting_delay", n.voting_delay),
+                                      ("voting_period", n.voting_period), ("proposal_threshold", n.proposal_threshold)) if v is not None]
         pairs += [("signer", a) for a in n.safe_owners] + [("module", a) for a in n.safe_modules] + [("ward", a) for a in n.wards]
         pairs += [("facet", a) for a in n.facets]
         if n.paused:
