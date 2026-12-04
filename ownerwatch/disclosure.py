@@ -17,6 +17,7 @@ import re
 from eth_abi import encode as abi_encode
 from web3 import Web3
 
+from . import __version__
 from .probe import (AM_PUBLIC_ROLE, AM_ROLE_PREFIX, DIAMONDCUT_SELECTOR, DUMMY_ADDR, MULTISIG_KINDS, ROLES, STRANGER, UPGRADE_FNS,
                     ZERO, Prober, _sel, _word_addr)
 
@@ -493,7 +494,8 @@ class Checker:
                 continue
             if kind not in VERIFIABLE or not comp:
                 self._add("power", pid, "unverifiable",
-                          f"{kind or 'no kind'} is not settled by chain state" if comp else "target is not a declared component")
+                          f"{kind or 'no kind'} is not settled by chain state (ownerwatch {__version__}; a file drafted by a newer "
+                          "version can use kinds this one does not know)" if comp else "target is not a declared component")
                 continue
             target = self._node(_a(comp["address"]))
             param_problem = None

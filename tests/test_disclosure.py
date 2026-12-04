@@ -92,6 +92,8 @@ def test_cli_init_scaffolds_disclosure_and_workflow(deployed, tmp_path):
     step = yaml.safe_load(wf.read_text())["jobs"]["disclosure"]["steps"][1]
     assert step["uses"].startswith("imal1ice/ownerwatch-action@")
     assert step["with"]["disclosure"] == "erc-8241.json" and step["with"]["badge"] == "badge.json"
+    from ownerwatch import __version__
+    assert step["with"]["version"] == __version__        # CI checks the file with the version that drafted it
 
 
 def test_drafted_edges_follow_the_owner_and_catch_a_stale_one(deployed):

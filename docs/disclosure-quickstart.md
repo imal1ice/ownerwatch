@@ -61,7 +61,7 @@ jobs:
           disclosure: erc-8241.json
           rpc: ${{ secrets.RPC_URL }}   # any endpoint that serves eth_call
           badge: badge.json
-          version: "0.15.0"             # badge needs ownerwatch >= 0.15.0
+          version: "0.16.0"             # the ownerwatch version that drafted your erc-8241.json
           fail-on-drift: false          # keep CI green; the badge still reddens on drift
 ```
 

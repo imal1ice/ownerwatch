@@ -47,9 +47,10 @@ jobs:
           disclosure: erc-8241.json
           rpc: ${{ secrets.RPC_URL }}   # any endpoint that serves eth_call
           badge: badge.json
-          version: "0.15.0"             # badge needs ownerwatch >= 0.15.0
+          version: "%%VERSION%%"             # the ownerwatch that drafted erc-8241.json; raise it when you re-draft with a newer one
           fail-on-drift: false          # keep CI green; the badge still reddens on drift
-"""
+""".replace("%%VERSION%%", __version__)     # CI checks the file with the version that wrote it: an older checker does not
+                                            # know record kinds a newer draft uses, and can read a correct file as wrong
 
 # When the report found a critical control gap, the footer opens by naming the risk class the reader just saw,
 # instead of the generic pointer. Price-free and jurisdiction-first (same "Work with me" link); most severe first.
