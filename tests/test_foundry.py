@@ -237,6 +237,29 @@ def test_role_ids_come_from_the_contract_not_from_the_name(anvil, artifacts, tmp
     assert len(failed) == 1 and f"hasRole(POOL_ADMIN_ROLE, {a1}): pinned true, now false" in failed[0]
 
 
+def test_a_governors_voting_parameters_are_pinned(anvil, artifacts, tmp_path, capsys):  # noqa: F811
+    """The probe reports a governor's voting delay, voting period and proposal threshold, so the drift test pins them:
+    a vote cut to a hundred blocks fails the test by name. The quorum is pinned where the contract states one value,
+    and said not to be where it does not."""
+    w3 = anvil
+    gov, bravo = _deploy(w3, *_art("GovernorLike")), _deploy(w3, *_art("GovernorBravoLike"))
+    src = _generate(capsys, tmp_path, ["--rpc", w3.provider.endpoint_uri, gov.address, bravo.address])
+    for sig, value in (("votingDelay()", 7200), ("votingPeriod()", 50400), ("proposalThreshold()", 1000 * 10**18)):
+        assert src.count(f'abi.encodeWithSignature("{sig}"), {value}, "{sig}");') == 2
+    assert src.count("// not pinned: the quorum: neither quorumVotes() nor quorumNumerator() answers") == 1      # the first one
+    assert f'abi.encodeWithSignature("quorumVotes()"), {400000 * 10**18}, "quorumVotes() (the quorum, as a fixed count)");' in src
+    results = _forge(tmp_path, w3.provider.endpoint_uri)
+    assert all(st == "Success" for st, _ in results.values()), results
+    snap = w3.provider.make_request("evm_snapshot", [])["result"]
+    _send(w3, gov.functions.setVotingPeriod(100))
+    try:
+        after = _forge(tmp_path, w3.provider.endpoint_uri)
+    finally:
+        w3.provider.make_request("evm_revert", [snap])
+    failed = {name: r for name, (st, r) in after.items() if st != "Success"}
+    assert list(failed) == [_test_for(after, gov.address)] and "votingPeriod(): pinned 50400, now 100" in failed[_test_for(after, gov.address)]
+
+
 def test_what_cannot_be_reproduced_is_said_not_dropped(anvil, artifacts):  # noqa: F811
     """A fact no read at the pinned block reproduces (here, an owner changed after the probe) becomes a `not pinned`
     line naming it, never a pin that fails at once or a silent omission."""

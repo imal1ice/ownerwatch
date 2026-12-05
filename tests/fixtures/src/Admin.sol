@@ -689,3 +689,8 @@ contract WardsNoteLike {
     function deny(address usr) external note { wards[usr] = 0; }
 }
 
+/// A governor that states its quorum as one fixed count, the GovernorBravo way.
+contract GovernorBravoLike is GovernorLike {
+    uint256 public quorumVotes = 400000 ether;
+}
+

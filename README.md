@@ -81,7 +81,7 @@ ownerwatch probe --config config.yaml --markdown --label Acme > admin-surface.md
 
 Want that check in CI? Add one step: `uses: imal1ice/ownerwatch-action@v1` ([ownerwatch-action](https://github.com/imal1ice/ownerwatch-action)) re-probes weekly and fails when a signer, delay or proxy admin changes from the committed report. `examples/github-action-drift.yml` is the full workflow.
 
-**Or pin it in `forge test`.** `probe --foundry` prints `AdminSurface.t.sol`, a self-contained Foundry test (no forge-std) that pins what the probe read at one block: `owner()`, the ERC-1967 implementation, admin and beacon slots, each ProxyAdmin's owner, `hasRole` for every holder found, each Safe's threshold, signers, modules and transaction guard, each EIP-2535 Diamond's facets, each timelock's delay, and AccessManager roles and function guards. Run on a fork of the live chain, it fails and names what changed:
+**Or pin it in `forge test`.** `probe --foundry` prints `AdminSurface.t.sol`, a self-contained Foundry test (no forge-std) that pins what the probe read at one block: `owner()`, the ERC-1967 implementation, admin and beacon slots, each ProxyAdmin's owner, `hasRole` for every holder found, each Safe's threshold, signers, modules and transaction guard, each EIP-2535 Diamond's facets, each timelock's delay, a governor's voting delay, voting period and proposal threshold, and AccessManager roles and function guards. Run on a fork of the live chain, it fails and names what changed:
 
 ```bash
 ownerwatch probe --foundry --rpc "$RPC" 0xYourProxy 0xYourSafe > test/AdminSurface.t.sol

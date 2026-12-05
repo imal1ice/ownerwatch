@@ -1,5 +1,6 @@
 """`probe --foundry`: a Foundry test that pins the admin surface the probe saw. Run on a fork of the live chain,
-`forge test` fails and names what changed when an owner, proxy slot, role, Safe or timelock delay drifts.
+`forge test` fails and names what changed when an owner, proxy slot, role, Safe, timelock delay or a governor's
+voting parameters drift.
 
 Every pin is read again here, at the probe's block, with the exact call the test makes, and goes in only when that
 read gives what the probe reported. Anything else becomes a `// not pinned: <why>` line: nothing is dropped."""
@@ -194,6 +195,8 @@ class _Writer:
         if n.diamond:
             self._diamond(t)
         self._delay(t)
+        if n.voting_period is not None:
+            self._governor(t)
         self._access_control(t)
         if n.kind == "access-manager":
             self._access_manager(t)
@@ -346,6 +349,19 @@ class _Writer:
             self.pin(t, "open_executor", n.address, "hasRole(bytes32,address)", "bool", int(n.open_executor),
                      [arg_b32(ROLES["EXECUTOR_ROLE"]), arg_addr(ZERO)], label="hasRole(EXECUTOR_ROLE, address(0)) (open executor)")
 
+    def _governor(self, t: _Test) -> None:
+        """A governor: how long a proposal waits, how long the vote runs, what it takes to propose. And the quorum where
+        the contract states it as one value: a fixed count (GovernorBravo) or a share of the supply (OpenZeppelin)."""
+        n = t.n
+        self.pin(t, "voting_delay", n.address, "votingDelay()", "uint", n.voting_delay)
+        self.pin(t, "voting_period", n.address, "votingPeriod()", "uint", n.voting_period)
+        self.pin(t, "proposal_threshold", n.address, "proposalThreshold()", "uint", n.proposal_threshold)
+        fixed = self.pin(t, None, n.address, "quorumVotes()", "uint", None, label="quorumVotes() (the quorum, as a fixed count)")
+        share = self.pin(t, None, n.address, "quorumNumerator()", "uint", None, label="quorumNumerator() (the quorum, as a share of supply)")
+        if fixed is None and share is None:
+            t.gaps.append("the quorum: neither quorumVotes() nor quorumNumerator() answers, and the probe does not read "
+                          "quorum(uint256), which is asked about one block or timestamp")
+
     def _role_ids(self, n: Node, name: str) -> list[bytes]:
         """The role ids a role name in the probe's output can stand for. A getter can return any hash
         (POOL_ADMIN_ROLE() is keccak256("POOL_ADMIN") in Aave), so names come from the contract, never from keccak(name)."""
@@ -469,7 +485,8 @@ class _Writer:
         n = t.n
         facts: dict[str, object] = {f: getattr(n, f) for f in ("implementation", "proxy_admin", "beacon", "owner", "pending_owner", "admin",
                                                               "clone_of", "authority", "kernel", "authorizer", "dao", "emergency",
-                                                              "safe_threshold", "delay", "paused", "open_executor")}
+                                                              "safe_threshold", "delay", "paused", "open_executor",
+                                                              "voting_delay", "voting_period", "proposal_threshold")}
         facts["safe_owners"] = n.safe_owners or None
         facts["safe_modules"] = n.safe_modules or None
         facts["safe_guard"] = n.safe_guard
