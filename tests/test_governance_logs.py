@@ -2,7 +2,8 @@
 
 Every log here is real: one or more per event type ownerwatch learned for Sky's pause and chief, Lido's
 Dual Governance and Emergency Protected Timelock, Rocket Pool's DAOs, CoW's solver allow-list, Gearbox's ACL,
-the 0x Settler deployer and Aave Governance V3's cancellation (the Governor event with its id indexed). No node is needed: the decoders only read the log itself."""
+the 0x Settler deployer, Aave Governance V3's cancellation (the Governor event with its id indexed) and Maker-style
+ward changes in each layout they are logged in. No node is needed: the decoders only read the log itself."""
 import json
 from pathlib import Path
 
@@ -70,6 +71,10 @@ def test_every_recorded_log_decodes(watcher):
     ("0x1998397e", "UnpausableAdminRemoved", "GearboxACL", "unpausable admin removed"),
     ("0xaa94c583", "Deployed", "SettlerDeployer", "new code deployed for feature"),
     ("0x789cf55b", "ProposalCanceled", "Governor", "proposal 546 cancelled"),      # Aave Governance V3: indexed id
+    ("0x65fae35e", "Rely", "Wards", "ward added: 0x"),          # rely(address) logged as an anonymous note
+    ("0x9c52a7f1", "Deny", "Wards", "ward removed: 0x"),        # deny(address), the same way
+    ("0xdd0e3403", "Rely", "Wards", "ward added: 0x"),          # the Rely(address) event
+    ("0x184450df", "Deny", "Wards", "ward removed: 0x"),        # the Deny(address) event
 ])
 def test_event_names_and_messages(watcher, prefix, event, source, text):
     for alert in decoded(watcher, prefix):
@@ -86,6 +91,17 @@ def test_an_indexed_execution_is_named_by_its_contract(watcher):
     aave = by_addr["0x9AEE0B04504CeF83A65AC3f0e838D0593BCb2BC7"]
     assert (lido.source, lido.message.startswith("timelock proposal ")) == ("EmergencyProtectedTimelock", True)
     assert (aave.source, aave.message, aave.severity) == ("Governor", "proposal 545 executed", "high")
+
+
+def test_a_ward_is_read_from_the_calldata_in_every_note_layout(watcher):
+    """Two real `rely` notes for the same new ward. The Vat's note has no sender: the ward is topic 1. The Jug's
+    (LibNote) has the caller in topic 1 and the ward in topic 2. The calldata in the data names the ward in both."""
+    ward = Web3.to_checksum_address("0xbaa65281c2fa2baacb2cb550ba051525a480d3f4")
+    notes = {r["address"]: r for r in LOGS if r["topics"][0].startswith("0x65fae35e")}
+    vat, jug = notes["0x35D1b3F3D7966A1DFe207aa4514C12a259A0492B"], notes["0x19c0976f590D67707E62397C87829d896Dc0f1F1"]
+    assert vat["topics"][1].endswith(ward[2:].lower()) and not jug["topics"][1].endswith(ward[2:].lower())
+    for alert in decoded(watcher, "0x65fae35e"):
+        assert (alert.severity, alert.message) == ("critical", f"ward added: {ward} can call every auth-gated function")
 
 
 def test_spell_plot_reads_the_spell_and_eta_from_calldata(watcher):

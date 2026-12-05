@@ -56,7 +56,7 @@ def artifacts():
                  "JunkGetters", "CatchAll", "SettableOwner", "SafeWithModule", "ProposerTimelock", "VaultWithSafe", "ModuleWithSafe",
                  "DelayModuleLike", "AccessControlLike", "RealOwnable", "LockedOwnable", "ScheduleTimelockLike", "DiamondLike", "SafeWithGuardLike",
                  "LegacyMultisigLike", "TargetProxyLike", "TargetProxyOtherGate", "UUPSImplLike", "ERC1967ProxyLike", "RoleTimelockLike",
-                 "RegistryUUPSImplLike", "NominatedOwnable", "TwoStepOwnable", "DelegatingLike", "DeprecatableLike", "GovernorLike",
+                 "RegistryUUPSImplLike", "NominatedOwnable", "TwoStepOwnable", "DelegatingLike", "DeprecatableLike", "GovernorLike", "WardsEventLike", "WardsNoteLike",
                  "CompoundTimelockLike"):
         art = json.loads((FIXTURES / "out" / "Admin.sol" / f"{name}.json").read_text())
         out[name] = (art["abi"], art["bytecode"]["object"])
@@ -173,6 +173,27 @@ def test_legacy_timelock(anvil, artifacts, tmp_path):
     by = {a.event: a for a in got}
     assert by["NewDelay"].severity == "critical" and "86400s" in by["NewDelay"].message
     assert "sig 'setFeeProtocol(uint8,uint8)'" in by["QueueTransaction"].message
+
+
+def test_ward_changes_alert_as_events_and_as_notes(anvil, artifacts, tmp_path):
+    """A ward can call every auth function on its contract. Newer contracts emit Rely / Deny; older ones only log the
+    call as an anonymous note. Both reach the watcher, under the same two names."""
+    w3 = anvil
+    deployer, new = w3.eth.accounts[0], w3.eth.accounts[3]
+    by_event, by_note = _deploy(w3, *artifacts["WardsEventLike"]), _deploy(w3, *artifacts["WardsNoteLike"])
+    cfg = Config(rpc_url="unused", chain_name="anvil", confirmations=0, start_block=w3.eth.block_number + 1,
+                 state_file=str(tmp_path / "c.json"), alerts=Alerts(),
+                 contracts=[Contract(by_event.address, "token"), Contract(by_note.address, "core")])
+    got: list = []
+    w = Watcher(cfg, Dispatcher(cfg.alerts, sinks=[got.append]), w3=w3)
+    for c in (by_event, by_note):
+        c.functions.rely(new).transact({"from": deployer})
+        w3.eth.wait_for_transaction_receipt(c.functions.deny(new).transact({"from": deployer}))
+    assert w.poll_once() == 4
+    assert sorted((a.label, a.event, a.severity) for a in got) == [
+        ("core", "Deny", "high"), ("core", "Rely", "critical"), ("token", "Deny", "high"), ("token", "Rely", "critical")]
+    assert all(a.source == "Wards" and new in a.message for a in got)
+    assert not any(deployer in a.message for a in got)          # the note's caller topic is not mistaken for the ward
 
 
 def test_governor_and_aragon(anvil, artifacts, tmp_path, monkeypatch):

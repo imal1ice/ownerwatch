@@ -351,6 +351,10 @@ CATALOG += [
     _single("Lift", "address", "whom", True, "critical", "new hat lifted in the chief: {whom}", "DSChief"),
     _single("LogSetOwner", "address", "owner", True, "critical", "owner set to {owner}", "DSAuth"),
     _single("LogSetAuthority", "address", "authority", True, "critical", "authority set to {authority}", "DSAuth"),
+    # Maker-style wards: `rely` lets an address call every `auth` function (including `rely`), `deny` takes it away.
+    # Newer contracts emit these two events; older ones log the call as an anonymous note (NOTE_SPECS below).
+    _single("Rely", "address", "usr", True, "critical", "ward added: {usr} can call every auth-gated function", "Wards"),
+    _single("Deny", "address", "usr", True, "high", "ward removed: {usr}", "Wards"),
     # Lido Dual Governance and its Emergency Protected Timelock. Executions emit ProposalExecuted(uint256),
     # the same signature as Governor's, so the Governor entry above decodes them.
     EventSpec("ProposalSubmitted", "ProposalSubmitted(uint256,address,(address,uint96,bytes)[])",
@@ -485,8 +489,11 @@ CATALOG += [
 
 @dataclass(frozen=True)
 class NoteSpec:
-    """A DSNote call log: anonymous, topic0 is the function selector, topics 1-3 are msg.sender and the
-    first two words of calldata, data carries msg.value and the full calldata."""
+    """A call logged as an anonymous note: topic0 is the function selector, and the data carries the calldata.
+    Three layouts are in use. DSNote: topics 1-3 are msg.sender and the first two words of calldata; data is msg.value
+    and the full calldata. LibNote (most of Maker's core): the same topics; data is the first 224 bytes of calldata.
+    The Vat's own note: no sender, topics 1-3 are the first three words of calldata. The arguments are always read
+    from the calldata in the data, which all three carry."""
     name: str
     signature: str
     args: tuple[str, ...]
@@ -495,7 +502,8 @@ class NoteSpec:
     source: str = "DSPause"
 
 
-# Sky's governance pause: spells are plotted (scheduled), then exec'd after the delay.
+# Sky's governance pause: spells are plotted (scheduled), then exec'd after the delay. And ward changes on the
+# contracts that predate the Rely / Deny events.
 NOTE_SPECS: dict[str, NoteSpec] = {}
 for _n in [
     NoteSpec("SpellPlotted", "plot(address,bytes32,bytes,uint256)", ("usr", "tag", "fax", "eta"),
@@ -503,6 +511,9 @@ for _n in [
     NoteSpec("SpellExecuted", "exec(address,bytes32,bytes,uint256)", ("usr", "tag", "fax", "eta"), "high", "spell {usr} executed"),
     NoteSpec("SpellDropped", "drop(address,bytes32,bytes,uint256)", ("usr", "tag", "fax", "eta"), "medium", "spell {usr} dropped"),
     NoteSpec("PauseDelaySet", "setDelay(uint256)", ("delay",), "critical", "pause delay set to {delay}s"),
+    # the same two names as the events above, so a ward change reads the same whichever way the contract logs it
+    NoteSpec("Rely", "rely(address)", ("usr",), "critical", "ward added: {usr} can call every auth-gated function", "Wards"),
+    NoteSpec("Deny", "deny(address)", ("usr",), "high", "ward removed: {usr}", "Wards"),
 ]:
     NOTE_SPECS["0x" + Web3.keccak(text=_n.signature).hex().removeprefix("0x")[:8] + "00" * 28] = _n
 

@@ -30,6 +30,7 @@ Every address in your config gets the full catalog:
 | Aave Governance V3 PayloadsController | PayloadCreated (with decoded actions), PayloadQueued, PayloadExecuted, PayloadCancelled, ExecutorSet, GuardianUpdated | medium to critical |
 | Aragon OS (Lido and others) | SetApp, SetPermission, ChangePermissionManager, StartVote, ExecuteVote | medium to critical |
 | Sky (MakerDAO) governance | DSPause spells plotted, executed and dropped, pause delay, owner and authority; DSChief Lift (new hat) | medium to critical |
+| Maker-style wards | a ward added (`rely`) or removed (`deny`), whether the contract emits `Rely` / `Deny` events or logs the call as an anonymous note, as the older contracts do | high to critical |
 | Lido Dual Governance and Emergency Protected Timelock | proposals submitted, scheduled and executed, Dual Governance state changes, proposers, committees, delays, emergency mode | medium to critical |
 | Rocket Pool DAOs | proposals added, executed and destroyed (protocol DAO, oDAO, security council), contract upgrades pending and applied, RocketStorage guardian | medium to critical |
 | CoW Protocol allow-list | SolverAdded, SolverRemoved, ManagerChanged, proxy upgrades | high / critical |

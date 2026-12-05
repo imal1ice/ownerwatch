@@ -378,9 +378,15 @@ class Watcher:
             message=msg, block=lg["blockNumber"], tx_hash=self._link(_hex(lg["transactionHash"])))
 
     def _decode_note(self, lg, spec) -> Alert | None:
-        """A DSNote log (Sky's pause): rebuild the call from the calldata the note carries."""
+        """A call logged as a note (Sky's pause, ward changes on older Maker contracts): rebuild the call from the
+        calldata the note carries. DSNote puts msg.value before it, so its second word is the offset 0x40; LibNote and
+        the Vat's note carry the calldata alone."""
         from eth_abi import decode as abi_decode
-        _wad, fax = abi_decode(["uint256", "bytes"], bytes(lg["data"]))
+        raw = bytes(lg["data"])
+        if int.from_bytes(raw[32:64], "big") == 64:
+            _wad, fax = abi_decode(["uint256", "bytes"], raw)
+        else:
+            (fax,) = abi_decode(["bytes"], raw)
         types = spec.signature[spec.signature.index("(") + 1:-1].split(",")   # no tuples in the note signatures
         values = abi_decode(types, bytes(fax)[4:])
         args = dict(zip(spec.args, values))

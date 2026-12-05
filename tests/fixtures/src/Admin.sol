@@ -661,3 +661,31 @@ contract GovernorLike {
     function setVotingPeriod(uint256 p) external { votingPeriod = p; }
 }
 
+/// Wards as newer Maker-style contracts log them: Rely / Deny events.
+contract WardsEventLike {
+    mapping(address => uint256) public wards;
+    event Rely(address indexed usr);
+    event Deny(address indexed usr);
+    function rely(address usr) external { wards[usr] = 1; emit Rely(usr); }
+    function deny(address usr) external { wards[usr] = 0; emit Deny(usr); }
+}
+
+/// Wards as the older contracts log them: no event, the call itself as an anonymous note (LibNote's layout:
+/// selector, caller, first two words of calldata as topics; 224 bytes of calldata as data).
+contract WardsNoteLike {
+    mapping(address => uint256) public wards;
+    modifier note {
+        _;
+        assembly {
+            let mark := mload(0x40)
+            mstore(0x40, add(mark, 288))
+            mstore(mark, 0x20)
+            mstore(add(mark, 0x20), 224)
+            calldatacopy(add(mark, 0x40), 0, 224)
+            log4(mark, 288, shl(224, shr(224, calldataload(0))), caller(), calldataload(4), calldataload(36))
+        }
+    }
+    function rely(address usr) external note { wards[usr] = 1; }
+    function deny(address usr) external note { wards[usr] = 0; }
+}
+
