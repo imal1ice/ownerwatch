@@ -47,6 +47,21 @@ PUBLIC_LOG_RPCS = {
     8453: "https://base.gateway.tenderly.co",
     42161: "https://arbitrum.gateway.tenderly.co",
 }
+# A batch of getters shares one gas allowance, and a call that burns everything it is given (an INVALID opcode: how
+# contracts compiled before late 2017 answer an unknown selector) leaves a sixty-fourth for the calls after it, which
+# then fail for want of gas and would read as "no such function". The last call of every batch is therefore one whose
+# only property is its price: the modexp precompile on a 512-byte modulus and a 64-byte exponent costs about 6.3M gas
+# (about 0.7M before the precompile was repriced), and the input for it is three length words and the exponent. If it
+# succeeds, every call before it was offered at least that much. If it does not, the batch is discarded.
+MODEXP = "0x0000000000000000000000000000000000000005"
+GAS_CANARY = bytes(32) + (64).to_bytes(32, "big") + (512).to_bytes(32, "big") + b"\xff" * 32 + bytes(32)
+# Zero-argument getters the probe asks of nearly every contract: asked together, in one request. The list is only a
+# head start. Any other getter the probe asks is added as it goes, and a getter not in the batch is asked on its own.
+COMMON_GETTERS = ("owner()", "pendingOwner()", "admin()", "getAdmin()", "getThreshold()", "getOwners()", "required()",
+                  "authority()", "kernel()", "appId()", "getAuthorizer()", "dao()", "emergency()", "upgradeAdmin()",
+                  "target()", "getMinDelay()", "getDelay()", "minDelay()", "delay()", "paused()", "facetAddresses()",
+                  "votingDelay()", "votingPeriod()", "proposalThreshold()", "CLOCK_MODE()", "ADMIN_ROLE()", "PUBLIC_ROLE()")
+MAX_LEARNED_GETTERS = 120
 MULTICALL3_ABI = [{"type": "function", "name": "aggregate3", "stateMutability": "payable",
                    "inputs": [{"name": "calls", "type": "tuple[]", "components": [
                        {"name": "target", "type": "address"}, {"name": "allowFailure", "type": "bool"}, {"name": "callData", "type": "bytes"}]}],
@@ -341,6 +356,9 @@ class Prober:
         self.role_source: dict[str, str] = {}    # address -> explorer host, where holders came from an explorer's index
         self.incomplete: list[str] = []      # what this report could not cover; printed under Findings
         self._code_cache: dict[str, bytes] = {}
+        self._getters: dict[bytes, None] = {_sel(s): None for s in (*COMMON_GETTERS, *NAMED_GETTERS)}   # selectors, in order
+        self._answers: dict[str, dict[bytes, bytes | None]] = {}    # the contract being probed -> its batched answers
+        self._batches = [0, 0]      # used, discarded: an endpoint whose batches never run is not asked for a fourth
         self._mc = None
         try:
             if len(self.w3.eth.get_code(MULTICALL3)) > 0:
@@ -379,7 +397,31 @@ class Prober:
         return None
 
     def _call(self, addr: str, sig: str) -> bytes | None:
-        return self._eth_call({"to": addr, "data": _sel(sig)})
+        sel = _sel(sig)
+        batched = self._answers.get(addr)
+        if batched is not None and sel in batched:
+            return batched[sel]
+        if len(self._getters) < MAX_LEARNED_GETTERS:
+            self._getters.setdefault(sel)       # asked with the rest, of the next contract
+        return self._eth_call({"to": addr, "data": sel})
+
+    def _prefetch(self, address: str) -> None:
+        """Ask one contract every getter the probe is likely to ask of it, in a single request, and keep the answers
+        for the length of its probe. An answer is used exactly as a call of its own would be: None when the getter
+        reverts or returns nothing. The batch is thrown away, and every getter asked on its own as before, when the
+        request fails or when its last call, the gas canary, did not run."""
+        if self._mc is None or (self._batches[0] == 0 and self._batches[1] >= 3):
+            return      # no Multicall3 here, or an endpoint that cannot run the canary (a low gas cap on eth_call)
+        sels = list(self._getters)
+        try:
+            res = self._mc.functions.aggregate3([(address, True, s) for s in sels] + [(MODEXP, True, GAS_CANARY)]).call()
+        except Exception:  # noqa: BLE001
+            res = []
+        if len(res) != len(sels) + 1 or not res[-1][0] or len(res[-1][1]) != 512:
+            self._batches[1] += 1
+            return
+        self._batches[0] += 1
+        self._answers[address] = {s: (bytes(r[1]) if r[0] and r[1] else None) for s, r in zip(sels, res)}
 
     def _call_args(self, addr: str, sig: str, args: bytes) -> bytes | None:
         return self._eth_call({"to": addr, "data": _sel(sig) + args})
@@ -1321,6 +1363,12 @@ class Prober:
         address = Web3.to_checksum_address(address)
         if address in self.seen:
             return self.seen[address]
+        try:
+            return self._probe(address)
+        finally:
+            self._answers.pop(address, None)    # batched answers are for this probe only: later reads ask the chain again
+
+    def _probe(self, address: str) -> Node:
         n = Node(address=address)
         self.seen[address] = n
         code = bytes(self.w3.eth.get_code(address))
@@ -1332,6 +1380,7 @@ class Prober:
         if n.code_size == 0:
             n.kind = "eoa"
             return n
+        self._prefetch(address)
         n.clone_of = _clone_target(code)
         n.implementation = self._slots_addr(address, IMPL_SLOT, *LEGACY_IMPL_SLOTS)
         n.proxy_admin = self._slots_addr(address, ADMIN_SLOT, LEGACY_ADMIN_SLOT)

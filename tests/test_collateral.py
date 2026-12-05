@@ -112,7 +112,10 @@ def test_failed_read_is_reported_never_clean(v1, monkeypatch):
     real = w3.eth.call
 
     def flaky(tx, *a, **k):
-        if tx.get("to") == omt:
+        # every read of this token fails, asked on its own or inside a Multicall3 batch: the RPC is failing, not the call
+        data = tx.get("data") or b""
+        data = data.hex() if isinstance(data, (bytes, bytearray)) else str(data)
+        if tx.get("to") == omt or omt[2:].lower() in data.lower():
             raise ValueError({"code": -32005, "message": "503 Server Error"})
         return real(tx, *a, **k)
 

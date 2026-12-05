@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -26,6 +27,15 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+def predeploy_multicall3(w3) -> None:
+    """Multicall3 at its usual address, as on every chain the probe is pointed at (tests/fixtures/multicall3.hex is its
+    runtime code from Ethereum mainnet). A fresh anvil does not have it, and without it the probe asks every getter on
+    its own: the batched reads would go untested. OWNERWATCH_TEST_NO_MULTICALL=1 runs the suite without it."""
+    if not os.environ.get("OWNERWATCH_TEST_NO_MULTICALL"):
+        w3.provider.make_request("anvil_setCode", ["0xcA11bde05977b3631167028862bE2a173976CA11",
+                                                   (FIXTURES / "multicall3.hex").read_text().strip()])
+
+
 @pytest.fixture(scope="module")
 def anvil():
     port = _free_port()
@@ -39,6 +49,7 @@ def anvil():
         except Exception:
             pass
         time.sleep(0.1)
+    predeploy_multicall3(w3)
     yield w3
     proc.terminate()
     proc.wait()
@@ -56,7 +67,7 @@ def artifacts():
                  "JunkGetters", "CatchAll", "SettableOwner", "SafeWithModule", "ProposerTimelock", "VaultWithSafe", "ModuleWithSafe",
                  "DelayModuleLike", "AccessControlLike", "RealOwnable", "LockedOwnable", "ScheduleTimelockLike", "DiamondLike", "SafeWithGuardLike",
                  "LegacyMultisigLike", "TargetProxyLike", "TargetProxyOtherGate", "UUPSImplLike", "ERC1967ProxyLike", "RoleTimelockLike",
-                 "RegistryUUPSImplLike", "NominatedOwnable", "TwoStepOwnable", "DelegatingLike", "DeprecatableLike", "GovernorLike", "WardsEventLike", "WardsNoteLike", "GovernorBravoLike",
+                 "RegistryUUPSImplLike", "NominatedOwnable", "TwoStepOwnable", "DelegatingLike", "DeprecatableLike", "GovernorLike", "WardsEventLike", "WardsNoteLike", "GovernorBravoLike", "GasBurnerLike",
                  "CompoundTimelockLike"):
         art = json.loads((FIXTURES / "out" / "Admin.sol" / f"{name}.json").read_text())
         out[name] = (art["abi"], art["bytecode"]["object"])

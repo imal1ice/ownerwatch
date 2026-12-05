@@ -696,3 +696,17 @@ contract GovernorBravoLike is GovernorLike {
     uint256 public quorumVotes = 400000 ether;
 }
 
+/// How a contract compiled before late 2017 answers a selector it does not know: an invalid opcode, which burns all
+/// the gas the call was given. It names a dao() all the same, through a getter that is not cheap (as a getter behind a
+/// proxy, or one that returns a long list, is not).
+contract GasBurnerLike {
+    address private _dao;
+    constructor() { _dao = msg.sender; }
+    function dao() external view returns (address) {
+        uint256 x;
+        for (uint256 i; i < 12000; i++) { x += i; }     // about a million gas
+        return x == 0 ? address(0) : _dao;
+    }
+    fallback() external { assembly { invalid() } }
+}
+
