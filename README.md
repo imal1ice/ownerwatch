@@ -53,7 +53,7 @@ Run `ownerwatch events` to print the catalog. Your own admin events go under `cu
 
 ```bash
 pip install ownerwatch
-ownerwatch probe --rpc https://eth.drpc.org --yaml --label Acme 0xYourProxy 0xYourSafe > config.yaml   # a config written from chain state
+ownerwatch probe --rpc https://mainnet.gateway.tenderly.co --yaml --label Acme 0xYourProxy 0xYourSafe > config.yaml   # a config written from chain state
 ownerwatch run --config config.yaml
 ```
 
@@ -72,8 +72,8 @@ Several chains in one process: put shared settings at the top level and a `chain
 **Don't know what to watch?** Point `probe` at your main contract and it walks the owner/admin/proxy chain, tells you who can upgrade or pause it, flags EOAs, 1-of-N Safes and Safe transaction guards, sees an EIP-2535 Diamond as upgradeable through `diamondCut` (an upgrade path no proxy slot reveals, so most tools read a Diamond as immutable), and prints a config:
 
 ```bash
-ownerwatch probe --rpc https://eth.drpc.org --safe-chain eth --label Acme 0xYourProxy 0xYourSafe
-ownerwatch probe --rpc https://eth.drpc.org --roles-from-logs 0xAccessControlContract   # every current role holder, replayed from logs since deployment
+ownerwatch probe --rpc https://mainnet.gateway.tenderly.co --safe-chain eth --label Acme 0xYourProxy 0xYourSafe
+ownerwatch probe --rpc https://mainnet.gateway.tenderly.co --roles-from-logs 0xAccessControlContract   # every current role holder, replayed from logs since deployment
 ownerwatch probe --config config.yaml --markdown --label Acme > admin-surface.md   # monthly report of everything you watch; set probe_rpc_url per chain if rpc_url rejects eth_call
 ```
 

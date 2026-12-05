@@ -556,3 +556,13 @@ def test_config_path_honours_roles_from_logs_candidates_and_chain_name(anvil, ar
     assert "admin surface on chain 31337" in out      # chain_name left at its default on another chain
     assert main(["probe", "--config", str(cfg), "--markdown", "--chain-name", "mainnet-fork"]) == 0
     assert "admin surface on mainnet-fork" in capsys.readouterr().out
+
+
+def test_a_rate_limit_gets_its_own_advice():
+    """An endpoint that answers but refuses the pace is not one that lacks eth_call: telling the user to find an RPC
+    "that serves eth_call" sends them the wrong way."""
+    from ownerwatch.cli import _rpc_hint
+    for text in ("429 Client Error: Too Many Requests for url: https://rpc.example/", "{'code': 15, 'message': 'You reached Public endpoint rate limit'}"):
+        assert "wait a minute" in _rpc_hint(ValueError(text)) and "another endpoint" in _rpc_hint(ValueError(text))
+    assert _rpc_hint(ValueError("the method eth_call does not exist")) == "set probe_rpc_url in the config or pass --rpc with an RPC that serves eth_call"
+

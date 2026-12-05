@@ -392,7 +392,8 @@ class Prober:
                 if _is_revert(e):
                     return None
                 if attempt == 2:
-                    raise ProbeRpcError(f"RPC failed eth_call ({redact(e)}); use an RPC that supports reads, e.g. https://eth.drpc.org") from e
+                    raise ProbeRpcError(f"RPC failed eth_call ({redact(e)}); use an RPC that answers eth_call, "
+                                        "e.g. https://mainnet.gateway.tenderly.co on Ethereum") from e
                 time.sleep(attempt + 1)
         return None
 

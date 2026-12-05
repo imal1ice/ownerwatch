@@ -99,6 +99,16 @@ def _footer(prober=None) -> str:
     return FOOTER
 
 
+def _rpc_hint(e: Exception) -> str:
+    """What to do about a failed read. An endpoint that answers but refuses the pace is a different problem from one
+    that does not serve eth_call, and the advice differs."""
+    text = str(e).lower()
+    if "429" in text or "too many requests" in text or "rate limit" in text:
+        return ("this RPC is refusing requests for now (a rate limit, common on keyless endpoints): wait a minute and "
+                "run it again, or pass --rpc (probe_rpc_url in a config) with another endpoint")
+    return "set probe_rpc_url in the config or pass --rpc with an RPC that serves eth_call"
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="ownerwatch", description="Alert when an EVM contract's admin surface changes.")
     p.add_argument("--version", action="version", version=__version__)
@@ -416,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
             if a.prove:
                 prober.prove()
         except (RuntimeError, ValueError, OSError, requests.RequestException, Web3Exception) as e:
-            print(f"error: {redact(e)}\nhint: set probe_rpc_url in the config or pass --rpc with an RPC that serves eth_call", file=sys.stderr)
+            print(f"error: {redact(e)}\nhint: {_rpc_hint(e)}", file=sys.stderr)
             return 2
         if a.markdown or a.json:
             output(prober, a.chain_name, roots)
