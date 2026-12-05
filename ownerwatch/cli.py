@@ -340,6 +340,7 @@ def main(argv: list[str] | None = None) -> int:
             while True:
                 todo = [x for x in [*addresses, *prober.seen] if x not in done and prober.seen[x].kind != "eoa"]
                 if not todo:
+                    prober.refresh_ward_notes()     # findings about wards, once every ward list is in
                     return status
                 for x in dict.fromkeys(todo):
                     done.add(x)

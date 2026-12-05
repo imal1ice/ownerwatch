@@ -652,6 +652,99 @@ def test_every_ward_is_listed_from_the_logs(anvil, artifacts, capsys):  # noqa: 
     assert "rerun with --roles-from-logs to replay its rely" not in out and a3 in out
 
 
+def _timelocked_proxy(w3, artifacts):  # noqa: F811
+    """A pause proxy as Maker has it: a contract whose owner is a timelock."""
+    pause = _deploy(w3, *artifacts["DSPauseLike"])
+    proxy = _deploy(w3, *artifacts["PauseProxyLike"])
+    _send(w3, proxy.functions.setOwner(pause.address))
+    return proxy
+
+
+def _ward_notes(p, c):
+    return sorted(x for x in p.seen[c.address].notes if x.startswith("ward is "))
+
+
+def test_two_contracts_that_are_each_others_ward_are_not_a_way_around_the_timelock(anvil, artifacts):  # noqa: F811
+    """Maker-style contracts authorise each other as a matter of course: a liquidation module and its auction contracts
+    are wards of one another. That loop is not a controller outside the timelock. What decides is who controls the loop
+    from outside: here a proxy owned by a timelock, then also a plain key."""
+    w3 = anvil
+    deployer, key = w3.eth.accounts[0], w3.eth.accounts[4]
+    proxy = _timelocked_proxy(w3, artifacts)
+    a, b = _deploy(w3, *artifacts["WardsEventLike"]), _deploy(w3, *artifacts["WardsEventLike"])
+    for c, other in ((a, b), (b, a)):
+        _send(w3, c.functions.rely(other.address))
+        _send(w3, c.functions.rely(proxy.address))
+        _send(w3, c.functions.deny(deployer))
+    p = Prober(w3)
+    for c in (a, b):
+        p.probe(c.address)
+        p.ward_history(c.address, 0)
+    p.refresh_ward_notes()
+    assert p.seen[a.address].wards == sorted([b.address, proxy.address])
+    assert p._timelocked(p.seen[a.address]) and p._timelocked(p.seen[b.address])
+    assert _ward_notes(p, a) == [] and _ward_notes(p, b) == []
+    lone = _deploy(w3, *artifacts["WardsEventLike"])                     # a loop with nobody outside it: no timelock there
+    lone2 = _deploy(w3, *artifacts["WardsEventLike"])
+    for c, other in ((lone, lone2), (lone2, lone)):
+        _send(w3, c.functions.rely(other.address))
+        _send(w3, c.functions.deny(deployer))
+    q = Prober(w3)
+    for c in (lone, lone2):
+        q.probe(c.address)
+        q.ward_history(c.address, 0)
+    q.refresh_ward_notes()
+    assert not q._timelocked(q.seen[lone.address])
+    assert _ward_notes(q, lone) == [f"ward is {lone2.address} with no recognised timelock in between"]
+    _send(w3, b.functions.rely(key))                                     # a key on one side of the first loop reaches both
+    r = Prober(w3)
+    for c in (a, b):
+        r.probe(c.address)
+        r.ward_history(c.address, 0)
+    r.refresh_ward_notes()
+    assert not r._timelocked(r.seen[a.address])
+    assert _ward_notes(r, a) == [f"ward is {b.address} with no recognised timelock in between"]
+    assert f"ward is an EOA {key}: no timelock or multisig on-chain" in _ward_notes(r, b)
+
+
+def test_ward_findings_do_not_depend_on_the_order_of_the_replays(anvil, artifacts):  # noqa: F811
+    """`upper` has one ward, `lower`. Whether that is worth a finding depends on lower's own wards. Before lower is
+    replayed the probe knows one of them, the pause proxy it tests for, which sits behind a timelock; the replay then
+    finds a plain key beside it. Replayed before or after upper, the finding on upper has to come out the same."""
+    from ownerwatch.probe import SKY_PAUSE_PROXY
+    w3 = anvil
+    deployer, key = w3.eth.accounts[0], w3.eth.accounts[5]
+    snap = w3.provider.make_request("evm_snapshot", [])["result"]       # the pause proxy's address is given code: undone below
+    try:
+        pause = _deploy(w3, *artifacts["DSPauseLike"])
+        proxy_abi = artifacts["PauseProxyLike"][0]
+        w3.provider.make_request("anvil_setCode", [SKY_PAUSE_PROXY, w3.eth.get_code(_deploy(w3, *artifacts["PauseProxyLike"]).address).hex()])
+        _send(w3, w3.eth.contract(address=SKY_PAUSE_PROXY, abi=proxy_abi).functions.setOwner(pause.address))
+        upper, lower = _deploy(w3, *artifacts["WardsEventLike"]), _deploy(w3, *artifacts["WardsEventLike"])
+        _send(w3, upper.functions.rely(lower.address))
+        _send(w3, upper.functions.deny(deployer))
+        _send(w3, lower.functions.rely(SKY_PAUSE_PROXY))
+        _send(w3, lower.functions.deny(deployer))
+
+        def findings(order, refresh=True):
+            p = Prober(w3)
+            for c in order:
+                p.probe(c.address)
+                p.ward_history(c.address, 0)
+            if refresh:
+                p.refresh_ward_notes()
+            return _ward_notes(p, upper)
+
+        assert findings((upper, lower)) == findings((lower, upper)) == []      # lower answers only to the timelocked proxy
+        _send(w3, lower.functions.rely(key))
+        finding = [f"ward is {lower.address} with no recognised timelock in between"]
+        assert findings((upper, lower)) == findings((lower, upper)) == finding
+        # what the last pass is for: upper was written up while lower still looked timelocked
+        assert findings((upper, lower), refresh=False) == [] and findings((lower, upper), refresh=False) == finding
+    finally:
+        w3.provider.make_request("evm_revert", [snap])
+
+
 def test_a_named_power_can_point_at_any_getter_and_needs_a_real_one(anvil, artifacts):  # noqa: F811
     """The file names the getter, the check calls it: a role ownerwatch has never heard of is still checkable."""
     w3 = anvil

@@ -687,14 +687,31 @@ class Prober:
         self.wards_replayed.add(addr)
         if log:
             log(f"  {addr}: {len(n.wards)} wards, of {len(order)} addresses its logs name")
-        for i, w in enumerate(n.wards):   # the same findings a ward gets when the probe meets it without a replay
-            if log and i and i % 20 == 0:     # each ward is read in full, with whoever controls it: slow when there are many
+        for i, w in enumerate(n.wards):   # each ward is read in full, with whoever controls it: slow when there are many
+            if log and i and i % 20 == 0:
                 log(f"  {addr}: reading ward {i} of {len(n.wards)}")
-            note = self._controller_note(n, w, ["ward"])
-            if note and note not in n.notes:
-                n.notes.append(note)
+            self.probe(w)
+        self._ward_notes(n)
         self._refine_notes()
         return n.wards
+
+    def _ward_notes(self, n: Node) -> None:
+        """What is worth saying about each ward of `n`, written afresh from what is known now."""
+        n.notes = [x for x in n.notes if not x.startswith("ward is ")]
+        for w in n.wards:
+            if any(w in x for x in n.notes):
+                continue          # already said, as "owner() and ward is ..." where one address is both
+            note = self._controller_note(n, w, ["ward"])
+            if note:
+                n.notes.append(note)
+
+    def refresh_ward_notes(self) -> None:
+        """Run once every replay is done. Whether a ward acts through a timelock depends on that ward's own wards, and
+        those may have been listed after the note about it was written: without this pass the findings would depend on
+        the order the contracts were replayed in."""
+        for addr in sorted(self.wards_replayed):
+            self._ward_notes(self.seen[addr])
+        self._refine_notes()
 
     def role_history(self, addr: str, from_block: int | None = None, logs_w3: Web3 | None = None,
                      log=None, to_block: int | None = None) -> dict[str, list[str]]:
@@ -1066,17 +1083,21 @@ class Prober:
             return f"{what} is {ctl} with no recognised timelock in between"
         return None
 
-    def _timelocked(self, n: Node, hops: int = 4) -> bool:
-        """A node acts through a timelock: it is one, or every controller it has (upgrade admin, owner(), admin())
-        is, within a few hops. Aave's PoolAddressesProvider is owned by an executor that the PayloadsController owns."""
+    def _timelocked(self, n: Node, hops: int = 4, below: frozenset = frozenset()) -> bool:
+        """A node acts through a timelock: it is one, or every controller it has (upgrade admin, owner(), admin(), a
+        ward) is, within a few hops. Aave's PoolAddressesProvider is owned by an executor that the PayloadsController
+        owns. Contracts that authorise each other (two Maker-style contracts, each a ward of the other) are a loop, not
+        a way out of the timelock: a controller already on the path being walked is left out, and what decides is
+        whoever controls the loop from outside. A loop with nobody outside it is not behind a timelock."""
         if n.kind in ("timelock", "legacy-timelock", "aragon-app"):   # an Aragon app acts only through DAO votes
             return True
         if hops == 0 or n.kind in ("eoa", *MULTISIG_KINDS):
             return False
-        ctls = {a for a in (n.proxy_admin, n.owner, n.admin, n.dao, n.emergency, *n.wards) if a and a != n.address}
+        below = below | {n.address}
+        ctls = {a for a in (n.proxy_admin, n.owner, n.admin, n.dao, n.emergency, *n.wards) if a and a not in below}
         if not ctls:   # an AccessControl contract with no owner: whoever holds DEFAULT_ADMIN_ROLE controls it
-            ctls = {a for a in n.roles.get("DEFAULT_ADMIN_ROLE", []) if a != n.address}
-        return bool(ctls) and all(self._timelocked(self.seen.get(a) or self.probe(a), hops - 1) for a in ctls)
+            ctls = {a for a in n.roles.get("DEFAULT_ADMIN_ROLE", []) if a not in below}
+        return bool(ctls) and all(self._timelocked(self.seen.get(a) or self.probe(a), hops - 1, below) for a in ctls)
 
     # ---- prove ----
     def _code(self, addr: str | None) -> bytes:
