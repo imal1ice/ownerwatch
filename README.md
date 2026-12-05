@@ -77,7 +77,7 @@ ownerwatch probe --rpc https://eth.drpc.org --roles-from-logs 0xAccessControlCon
 ownerwatch probe --config config.yaml --markdown --label Acme > admin-surface.md   # monthly report of everything you watch; set probe_rpc_url per chain if rpc_url rejects eth_call
 ```
 
-`--roles-from-logs` finds the creation block on Sourcify and reads the history from a free public log gateway on Ethereum, Optimism, Arbitrum, Gnosis and Polygon; on Base (and for any chain without one) pass `--logs-rpc` with an RPC that serves wide `eth_getLogs` ranges, or `--from-block` to bound the scan.
+On a contract with Maker-style wards (`rely` / `deny`), the same flag lists every ward: the mapping does not enumerate its members, so their logs are replayed and each address is confirmed with `wards(address)`. `--roles-from-logs` finds the creation block on Sourcify and reads the history from a free public log gateway on Ethereum, Optimism, Arbitrum, Gnosis and Polygon; on Base (and for any chain without one) pass `--logs-rpc` with an RPC that serves wide `eth_getLogs` ranges, or `--from-block` to bound the scan.
 
 Want that check in CI? Add one step: `uses: imal1ice/ownerwatch-action@v1` ([ownerwatch-action](https://github.com/imal1ice/ownerwatch-action)) re-probes weekly and fails when a signer, delay or proxy admin changes from the committed report. `examples/github-action-drift.yml` is the full workflow.
 

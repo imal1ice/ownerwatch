@@ -17,7 +17,7 @@ from web3.middleware import ExtraDataToPOAMiddleware
 
 from . import __version__
 from .alerts import redact
-from .events import _norm, topic0
+from .events import _norm, note_calldata, topic0
 
 IMPL_SLOT = int("0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc", 16)
 ADMIN_SLOT = int("0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103", 16)
@@ -116,6 +116,11 @@ MULTISIG_KINDS = ("safe", "legacy-multisig")    # threshold-of-owners wallets: a
 SCHEDULE_FN = "schedule(address,uint256,bytes,bytes32,bytes32,uint256)"    # OpenZeppelin TimelockController
 MINT_FN_NAME = re.compile(r"^(mint|issue)", re.I)
 SIMPLE_ARG = re.compile(r"^(address|bool|string|bytes\d*|u?int\d*)$")
+
+
+# a ward added or removed: the two events newer Maker-style contracts emit, and the notes older ones log for the calls
+WARD_NOTE_TOPICS = tuple("0x" + Web3.keccak(text=s)[:4].hex() + "00" * 28 for s in ("rely(address)", "deny(address)"))
+WARD_TOPICS = tuple("0x" + Web3.keccak(text=s).hex().removeprefix("0x") for s in ("Rely(address)", "Deny(address)")) + WARD_NOTE_TOPICS
 
 
 class LogRangeTooNarrow(RuntimeError):
@@ -308,7 +313,8 @@ class Node:
     authorizer: str | None = None       # Balancer-style getAuthorizer(), followed to the actual authorizer
     dao: str | None = None              # dao() (Curve admin contracts and similar)
     emergency: str | None = None        # emergency() (Curve)
-    wards: list[str] = field(default_factory=list)   # DSAuth/Maker wards among the addresses tested
+    wards: list[str] = field(default_factory=list)   # Maker-style wards: among the addresses tested, or all of them once replayed
+    has_wards: bool = False             # the contract keeps a wards(address) mapping, whoever is in it
     open_executor: bool | None = None
     delegate: str | None = None         # EIP-7702: an EOA whose code delegates to this contract
     named: dict[str, str] = field(default_factory=dict)   # NAMED_GETTERS label -> address
@@ -331,6 +337,7 @@ class Prober:
         self.w3 = w3
         self.seen: dict[str, Node] = {}
         self.replayed: set[str] = set()      # addresses whose role logs were replayed
+        self.wards_replayed: set[str] = set()    # addresses whose rely / deny logs were replayed
         self.role_source: dict[str, str] = {}    # address -> explorer host, where holders came from an explorer's index
         self.incomplete: list[str] = []      # what this report could not cover; printed under Findings
         self._code_cache: dict[str, bytes] = {}
@@ -594,6 +601,59 @@ class Prober:
                 log(f"  logs {start - from_block}/{to_block - from_block + 1} blocks, chunk {chunk}")
         return out
 
+    def _history_logs(self, params: dict, from_block: int, to_block: int | None, logs_w3: Web3 | None, log=None) -> list:
+        """One contract's logs for a set of topics, over its whole history: from the keyless gateway that serves full
+        ranges where the chain has one, else from --logs-rpc or --rpc, split as the endpoint demands."""
+        if logs_w3 is None and self.w3.eth.chain_id in PUBLIC_LOG_RPCS:
+            try:
+                public = Web3(Web3.HTTPProvider(PUBLIC_LOG_RPCS[self.w3.eth.chain_id], request_kwargs={"timeout": 60}))
+                return self._get_logs_split(params, from_block, to_block or public.eth.block_number, w3=public, log=log)
+            except Exception as e:  # noqa: BLE001
+                if log:
+                    log(f"  public log gateway failed ({e}); falling back to --rpc")
+                return self._get_logs_split(params, from_block, to_block or self.w3.eth.block_number, log=log)
+        return self._get_logs_split(params, from_block, to_block or (logs_w3 or self.w3).eth.block_number, w3=logs_w3, log=log)
+
+    def ward_history(self, addr: str, from_block: int | None = None, logs_w3: Web3 | None = None,
+                     log=None, to_block: int | None = None) -> list[str]:
+        """List every ward of a Maker-style contract. The logs say whom to ask: each address ever relied on or denied
+        (as Rely / Deny events, or as the anonymous notes older contracts log for the two calls) and each caller those
+        notes name, who had to be a ward to make the call. The chain answers: wards(address) for each, at the pinned
+        block. Not found this way: a ward set in a constructor that logged nothing, never denied, and that never
+        called rely or deny itself."""
+        addr = Web3.to_checksum_address(addr)
+        n = self.seen.get(addr) or self.probe(addr)
+        if from_block is None:
+            from_block = self.creation_block(addr)
+            if log:
+                log(f"  {addr}: scanning ward logs from block {from_block}")
+        logs = self._history_logs({"address": addr, "topics": [list(WARD_TOPICS)]}, from_block, to_block, logs_w3, log)
+        asked = set(n.wards)
+        for lg in logs:
+            words = [bytes(t) for t in lg["topics"][1:2]]      # the ward (events, the Vat's note) or the caller (LibNote, DSNote)
+            if _norm("0x" + bytes(lg["topics"][0]).hex()) in WARD_NOTE_TOPICS:
+                words.append(note_calldata(bytes(lg["data"]))[4:36])     # the ward, in every note layout
+            for w in words:
+                if len(w) == 32 and not any(w[:12]) and any(w):
+                    asked.add(Web3.to_checksum_address("0x" + w[-20:].hex()))
+        asked.discard(addr)
+        order = sorted(asked)
+        answers = self._batch_calls([(addr, _sel("wards(address)") + _pad(w)) for w in order])
+        if any(r is None for r in answers):
+            raise ProbeRpcError(f"wards(address) on {addr} did not answer while confirming its wards")
+        n.wards = [w for w, r in zip(order, answers) if len(r) == 32 and int.from_bytes(r, "big") == 1]
+        self.wards_replayed.add(addr)
+        if log:
+            log(f"  {addr}: {len(n.wards)} wards, of {len(order)} addresses its logs name")
+        for i, w in enumerate(n.wards):   # the same findings a ward gets when the probe meets it without a replay
+            if log and i and i % 20 == 0:     # each ward is read in full, with whoever controls it: slow when there are many
+                log(f"  {addr}: reading ward {i} of {len(n.wards)}")
+            note = self._controller_note(n, w, ["ward"])
+            if note and note not in n.notes:
+                n.notes.append(note)
+        self._refine_notes()
+        return n.wards
+
     def role_history(self, addr: str, from_block: int | None = None, logs_w3: Web3 | None = None,
                      log=None, to_block: int | None = None) -> dict[str, list[str]]:
         """Replay RoleGranted/RoleRevoked logs to list current holders per role.
@@ -616,16 +676,7 @@ class Prober:
                 log(f"  {addr}: scanning role logs from block {from_block}")
         params = {"address": addr, "topics": [[t for t in (granted, revoked, guards) if t]]}
         try:
-            if logs_w3 is None and self.w3.eth.chain_id in PUBLIC_LOG_RPCS:
-                try:
-                    public = Web3(Web3.HTTPProvider(PUBLIC_LOG_RPCS[self.w3.eth.chain_id], request_kwargs={"timeout": 60}))
-                    logs = self._get_logs_split(params, from_block, to_block or public.eth.block_number, w3=public, log=log)
-                except Exception as e:  # noqa: BLE001
-                    if log:
-                        log(f"  public log gateway failed ({e}); falling back to --rpc")
-                    logs = self._get_logs_split(params, from_block, to_block or self.w3.eth.block_number, log=log)
-            else:
-                logs = self._get_logs_split(params, from_block, to_block or (logs_w3 or self.w3).eth.block_number, w3=logs_w3, log=log)
+            logs = self._history_logs(params, from_block, to_block, logs_w3, log)
         except LogRangeTooNarrow:
             # The logs cannot be replayed from here in any reasonable time. For AccessControl there is another way to the
             # same answer: every account an explorer ever saw granted a role, each tested with hasRole at the pinned block.
@@ -956,6 +1007,22 @@ class Prober:
                     reaches = r == 0 or gates_on(r, t) or any(gates_on(x, t) for x in administers.get(r, []))
                     if reaches and tn not in t.notes:
                         t.notes.append(tn)
+
+    def _controller_note(self, n: Node, ctl: str, roles: list[str]) -> str | None:
+        """What is worth saying about one controller of `n`: a single key, a 1-of-N multisig, or no timelock on the way."""
+        c = self.probe(ctl)
+        what = " and ".join(roles)
+        if c.kind == "eoa":
+            return (f"{what} is an EOA {ctl}" + (f" (EIP-7702 delegated to {c.delegate})" if c.delegate else "")
+                    + (": no multisig on-chain" if n.kind in ("timelock", "legacy-timelock") else ": no timelock or multisig on-chain"))
+        if c.kind in MULTISIG_KINDS and c.safe_threshold == 1:
+            return f"{what} is a 1-of-N {self._ms(c)} {ctl}"
+        if c.kind in (*MULTISIG_KINDS, "contract", "proxy") and n.kind in ("proxy", "contract") and not self._timelocked(c):
+            if roles == ["owner()"] and n.proxy_admin and n.proxy_admin != ctl:
+                return (f"owner() is {ctl} with no timelock: owner-level settings change immediately "
+                        f"(upgrades are separate, via {n.proxy_admin})")
+            return f"{what} is {ctl} with no recognised timelock in between"
+        return None
 
     def _timelocked(self, n: Node, hops: int = 4) -> bool:
         """A node acts through a timelock: it is one, or every controller it has (upgrade admin, owner(), admin())
@@ -1380,7 +1447,13 @@ class Prober:
         upgrade_admin = self._addr(address, "upgradeAdmin()")   # Euler-style factories upgrade their beacon proxies
         if upgrade_admin and not n.proxy_admin:
             n.proxy_admin = upgrade_admin
-        if n.kind not in ("eoa", "safe") and self._call_args(address, "wards(address)", bytes(32)) is not None:
+        if n.kind not in ("eoa", "safe"):
+            # a wards mapping answers one word for an address nobody relied on; a fallback that answers everything
+            # answers an undefined selector too, and is not one
+            zero = self._call_args(address, "wards(address)", bytes(32))
+            n.has_wards = (zero is not None and len(zero) == 32
+                           and self._eth_call({"to": address, "data": bytes.fromhex("0badc0de")}) is None)
+        if n.has_wards:
             r = self._call_args(address, "wards(address)", bytes(12) + bytes.fromhex(SKY_PAUSE_PROXY[2:]))
             if r and int.from_bytes(r[:32], "big") == 1:
                 n.wards.append(SKY_PAUSE_PROXY)
@@ -1430,20 +1503,9 @@ class Prober:
                 else:
                     n.notes.append(f"Safe module {module} ({'an EOA' if c.kind == 'eoa' else c.kind}) can execute without the signers")
             for ctl, roles in links.items():
-                c = self.probe(ctl)
-                what = " and ".join(roles)
-                if c.kind == "eoa":
-                    n.notes.append(f"{what} is an EOA {ctl}" + (f" (EIP-7702 delegated to {c.delegate})" if c.delegate else "")
-                                   + (": no multisig on-chain" if n.kind in ("timelock", "legacy-timelock")
-                                      else ": no timelock or multisig on-chain"))
-                elif c.kind in MULTISIG_KINDS and c.safe_threshold == 1:
-                    n.notes.append(f"{what} is a 1-of-N {self._ms(c)} {ctl}")
-                elif c.kind in (*MULTISIG_KINDS, "contract", "proxy") and n.kind in ("proxy", "contract") and not self._timelocked(c):
-                    if roles == ["owner()"] and n.proxy_admin and n.proxy_admin != ctl:
-                        n.notes.append(f"owner() is {ctl} with no timelock: owner-level settings change immediately "
-                                       f"(upgrades are separate, via {n.proxy_admin})")
-                    else:
-                        n.notes.append(f"{what} is {ctl} with no recognised timelock in between")
+                note = self._controller_note(n, ctl, roles)
+                if note:
+                    n.notes.append(note)
             if n.kind in ("proxy", "contract"):
                 for sig, label in NAMED_GETTERS.items():
                     a = self._addr(address, sig)
@@ -1625,6 +1687,9 @@ def markdown_report(prober: Prober, label: str, chain_name: str, roots: list[Nod
     if any(n.kind == "access-manager" and n.address not in prober.replayed for n in prober.seen.values()):
         lines.append("- An AccessManager was found. It does not list its members, so only the tested addresses were checked for "
                      "roles: rerun with --roles-from-logs, or pass likely holders with --role-candidates.")
+    if any(n.has_wards and n.address not in prober.wards_replayed for n in prober.seen.values()):
+        lines.append("- A contract with Maker-style wards was found. It does not list them, so only Sky's pause proxy was tested "
+                     "as one: rerun with --roles-from-logs to replay its rely / deny logs and list every ward.")
     lines += [f"- Not covered: {x}" for x in prober.incomplete]
     if prove:
         proofs = [(n.address, p) for n in prober.seen.values() for p in n.proofs]

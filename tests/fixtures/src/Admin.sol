@@ -666,6 +666,7 @@ contract WardsEventLike {
     mapping(address => uint256) public wards;
     event Rely(address indexed usr);
     event Deny(address indexed usr);
+    constructor() { wards[msg.sender] = 1; emit Rely(msg.sender); }
     function rely(address usr) external { wards[usr] = 1; emit Rely(usr); }
     function deny(address usr) external { wards[usr] = 0; emit Deny(usr); }
 }
@@ -685,6 +686,7 @@ contract WardsNoteLike {
             log4(mark, 288, shl(224, shr(224, calldataload(0))), caller(), calldataload(4), calldataload(36))
         }
     }
+    constructor() { wards[msg.sender] = 1; }      // as the older contracts do: the first ward is set without a log
     function rely(address usr) external note { wards[usr] = 1; }
     function deny(address usr) external note { wards[usr] = 0; }
 }

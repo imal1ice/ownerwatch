@@ -502,6 +502,13 @@ class NoteSpec:
     source: str = "DSPause"
 
 
+def note_calldata(data: bytes) -> bytes:
+    """The calldata a note carries. DSNote puts msg.value before it, so the second word of its data is the offset
+    0x40; LibNote and the Vat's own note carry the calldata alone."""
+    at = 64 if int.from_bytes(data[32:64], "big") == 64 else 32
+    return data[at + 32: at + 32 + int.from_bytes(data[at:at + 32], "big")]
+
+
 # Sky's governance pause: spells are plotted (scheduled), then exec'd after the delay. And ward changes on the
 # contracts that predate the Rely / Deny events.
 NOTE_SPECS: dict[str, NoteSpec] = {}

@@ -369,6 +369,13 @@ class Checker:
             return out
         return {self._role_hash(t.address, name): hs for name, hs in t.roles.items()}
 
+    def observed_wards(self, t) -> list[str]:
+        """The wards of a Maker-style contract at the pinned block: every one, when logs are replayed (each confirmed
+        with wards(address)); otherwise only the candidate the probe tests."""
+        if self.roles_from_logs and t.has_wards and t.address not in self.prober.wards_replayed:
+            self.prober.ward_history(t.address, self.from_block, self.logs_w3, to_block=self.block)
+        return t.wards
+
     def _add(self, record: str, rid: str, status: str, detail: str, declared=None, observed=None) -> None:
         self.results.append({"record": record, "id": rid, "status": status, "detail": detail,
                              "declared": declared, "observed": observed})
@@ -619,7 +626,7 @@ class Checker:
             if t.pending_owner:
                 seen.append(("PENDING_OWNERSHIP", None, t.pending_owner))
             seen += [("NAMED", getter, a) for getter, a in self.named_controllers(t)]
-            seen += [("WARD", None, w) for w in t.wards]
+            seen += [("WARD", None, w) for w in self.observed_wards(t)]
             for h, holders in self.observed_roles(t).items():
                 seen += [("ROLE", h, x) for x in holders]
             for rid, holders in self.observed_am_roles(t).items():
@@ -675,13 +682,15 @@ class Checker:
                 "nonce": d.get("nonce"), "summary": summary, "results": self.results, "undisclosed": undisclosed,
                 "outOfScope": out_of_scope, **({"changes": changes} if changes is not None else {}),
                 "scope": ("completeness is checked over the declared components only, for upgrade admins, owner(), a pending owner, "
-                          "controllers named by getter (admin(), curator(), guardian(), dao(), ...) and every "
-                          "AccessControl role holder replayed from RoleGranted/RoleRevoked logs up to the pinned block"
+                          "controllers named by getter (admin(), curator(), guardian(), dao(), ...), every "
+                          "AccessControl role holder replayed from RoleGranted/RoleRevoked logs and every Maker-style ward "
+                          "replayed from rely / deny logs, up to the pinned block"
                           if self.roles_from_logs else
                           "completeness is checked over the declared components only, for upgrade admins, owner(), a pending owner, "
                           "controllers named by getter (admin(), curator(), guardian(), dao(), ...) and the "
                           "roles ownerwatch tests (" + ", ".join(ROLES) + ") held by addresses the disclosure or the chain "
-                          "names; replay role logs for every holder") + self._explorer_note()}
+                          "names; of Maker-style wards, only Sky's pause proxy is tested; replay logs for every role holder "
+                          "and every ward") + self._explorer_note()}
 
 
 def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, roles_from_logs: bool = False,
@@ -739,7 +748,7 @@ def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, r
         for getter, a in ck.named_controllers(r):      # whoever the contract names through a getter of its own
             powers.append({"powerId": f"{getter[:-2].lower()}-{cid}", "kind": "NAMED", "getter": getter, "enabled": True, "target": cid,
                            "controllerNodeId": nid(a)})
-        for w in r.wards:                               # Maker-style auth
+        for w in ck.observed_wards(r):                  # Maker-style auth: every ward, when the logs are replayed
             powers.append({"powerId": f"ward-{cid}-{w[2:].lower()}", "kind": "WARD", "enabled": True, "target": cid,
                            "controllerNodeId": nid(w)})
         if r.pending_owner:     # named as the next owner and able to accept: control with a date attached
@@ -840,6 +849,9 @@ def draft(w3: Web3, addresses: list[str], name: str, block: int | None = None, r
             if k in n:
                 pw[k] = n[k]
     assumptions = []
+    if p.wards_replayed:  # how the ward lists were built, and the one case that method cannot see
+        assumptions.append(f"Wards of {', '.join(sorted(p.wards_replayed))} were listed by replaying rely / deny logs and each confirmed "
+                           f"with wards(address) at block {ck.block}; a ward set in a constructor that logged nothing would be missed.")
     if p.role_source:     # where the role holders came from, when it was not a log replay
         assumptions.append(f"Role holders of {', '.join(sorted(p.role_source))} were listed from an explorer's log index "
                            f"({', '.join(sorted(set(p.role_source.values())))}) and each confirmed with hasRole at block {ck.block}; "

@@ -790,6 +790,10 @@ class CollateralReport:
                     _, err = self._guard(f"role history of {where}", lambda w=where: self.prober.role_history(w, None, self.logs_w3, log=self.log, to_block=self.block))
                     if err:
                         t.open.append(f"role history could not be read ({err}): role holders may be incomplete")
+                if not t.error and self.prober.seen.get(where) and self.prober.seen[where].has_wards:
+                    _, err = self._guard(f"ward history of {where}", lambda w=where: self.prober.ward_history(w, None, self.logs_w3, log=self.log, to_block=self.block))
+                    if err:
+                        t.open.append(f"ward history could not be read ({err}): its wards may be incomplete")
         cands = list(dict.fromkeys([*self.prober.seen, *(o for n in list(self.prober.seen.values()) for o in n.safe_owners)]))
         for t in self.all_tokens():
             if not t.error:

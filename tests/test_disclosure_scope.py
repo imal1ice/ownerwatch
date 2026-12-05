@@ -614,6 +614,44 @@ def test_a_ward_is_declared_and_checked(anvil, artifacts):  # noqa: F811
     assert [(u["kind"], u["holder"]) for u in Checker(w3).check(d)["undisclosed"]] == [("WARD", SKY_PAUSE_PROXY)]
 
 
+def test_every_ward_is_listed_from_the_logs(anvil, artifacts, capsys):  # noqa: F811
+    """A wards mapping does not list its members, and the probe on its own tests one candidate. The contract's rely /
+    deny logs name everyone to ask, in either form they are logged, and wards(address) answers for each."""
+    w3 = anvil
+    deployer, a1, a2, a3 = w3.eth.accounts[:4]
+    by_event, by_note = _deploy(w3, *artifacts["WardsEventLike"]), _deploy(w3, *artifacts["WardsNoteLike"])
+    for c in (by_event, by_note):
+        _send(w3, c.functions.rely(a1))
+        _send(w3, c.functions.rely(a2))
+        _send(w3, c.functions.deny(a1))
+    p = Prober(w3)
+    assert p.probe(by_event.address).has_wards and p.probe(by_event.address).wards == []      # nobody it knows to ask
+    assert p.ward_history(by_event.address, 0) == sorted([deployer, a2])
+    # the older form: the first ward was set in the constructor with no log. It is found as the caller of rely
+    assert p.ward_history(by_note.address, 0) == sorted([deployer, a2])
+    assert any(f"ward is an EOA {a2}" in note for note in p.seen[by_note.address].notes)
+    assert not Prober(w3).probe(_deploy(w3, *artifacts["CatchAll"]).address).has_wards          # answers everything: not a mapping
+
+    d = draft(w3, [by_event.address, by_note.address], "T", **REPLAY)
+    wards = {(pw["target"], next(n["address"] for n in d["nodes"] if n["nodeId"] == pw["controllerNodeId"]))
+             for pw in d["powers"] if pw["kind"] == "WARD"}
+    assert len(wards) == 4 and {a for _, a in wards} == {deployer, a2}
+    assert any("replaying rely / deny logs" in x for x in d["scope"]["assumptions"])
+    assert Checker(w3, **REPLAY).check(d)["summary"] == {"ok": Checker(w3, **REPLAY).check(d)["summary"]["ok"], "mismatch": 0,
+                                                         "unverifiable": 0, "undisclosed": 0, "outOfScope": 0}
+    _send(w3, by_note.functions.rely(a3))                           # a ward the file does not name
+    res = Checker(w3, **REPLAY).check(d)
+    assert [(u["kind"], u["holder"]) for u in res["undisclosed"]] == [("WARD", a3)] and "every Maker-style ward" in res["scope"]
+    quiet = Checker(w3).check(d)                                    # without the replay the new ward is not seen, and the scope says so
+    assert quiet["undisclosed"] == [] and "only Sky's pause proxy is tested" in quiet["scope"]
+
+    assert main(["probe", "--rpc", w3.provider.endpoint_uri, "--markdown", by_note.address]) == 0
+    assert "rerun with --roles-from-logs to replay its rely / deny logs" in capsys.readouterr().out
+    assert main(["probe", "--rpc", w3.provider.endpoint_uri, "--markdown", "--roles-from-logs", "--from-block", "0", by_note.address]) == 0
+    out = capsys.readouterr().out
+    assert "rerun with --roles-from-logs to replay its rely" not in out and a3 in out
+
+
 def test_a_named_power_can_point_at_any_getter_and_needs_a_real_one(anvil, artifacts):  # noqa: F811
     """The file names the getter, the check calls it: a role ownerwatch has never heard of is still checkable."""
     w3 = anvil

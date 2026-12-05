@@ -138,7 +138,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="prove each finding with an eth_call simulation at the pinned block: the privileged call succeeds "
                          "from the holder and reverts from a stranger (eth_call only, nothing is sent)")
     pr.add_argument("--roles-from-logs", action="store_true",
-                    help="replay RoleGranted/RoleRevoked logs to list every current role holder (needs an RPC with log history)")
+                    help="replay RoleGranted/RoleRevoked logs to list every current role holder, and rely / deny logs to list "
+                         "every Maker-style ward (needs an RPC with log history)")
     pr.add_argument("--from-block", type=int, default=None,
                     help="with --roles-from-logs: first block to scan (default: creation block from Sourcify or a code search)")
     pr.add_argument("--role-candidates", default="",
@@ -348,6 +349,13 @@ def main(argv: list[str] | None = None) -> int:
                     except Exception as e:  # noqa: BLE001
                         print(f"# role history for {x} failed: {redact(e)}", file=sys.stderr)
                         prober.incomplete.append(f"role history for {x} could not be read, so its holders may be incomplete")
+                        status = 2
+                    try:
+                        if prober.seen[x].has_wards:      # Maker-style auth: the contract does not list its wards either
+                            prober.ward_history(x, a.from_block, logs_w3, log=lambda m: print(m, file=sys.stderr), to_block=block)
+                    except Exception as e:  # noqa: BLE001
+                        print(f"# ward history for {x} failed: {redact(e)}", file=sys.stderr)
+                        prober.incomplete.append(f"ward history for {x} could not be read, so its wards may be incomplete")
                         status = 2
 
         def output(prober, chain_name, roots) -> None:

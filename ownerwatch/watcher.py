@@ -17,7 +17,7 @@ from .config import Config
 from .decode import describe_call, describe_signature_call
 from .safe import SafeQueueWatcher, SafeTarget
 from .events import (ADMIN_TOPICS, BY_TOPIC, DG_STATES, ERC721_TRANSFER_SPEC, ERC1155_BATCH_SPEC, ERC1155_SINGLE_SPEC,
-                     ERC1155_TOPICS, GOVERNOR_EXECUTED_INDEXED, LIDO_EMERGENCY_PROTECTED_TIMELOCK, NOTE_SPECS, TRANSFER_SPEC,
+                     ERC1155_TOPICS, GOVERNOR_EXECUTED_INDEXED, LIDO_EMERGENCY_PROTECTED_TIMELOCK, NOTE_SPECS, TRANSFER_SPEC, note_calldata,
                      TRANSFER_TOPIC, VARIANTS_BY_TOPIC)
 
 log = logging.getLogger("ownerwatch")
@@ -382,11 +382,7 @@ class Watcher:
         calldata the note carries. DSNote puts msg.value before it, so its second word is the offset 0x40; LibNote and
         the Vat's note carry the calldata alone."""
         from eth_abi import decode as abi_decode
-        raw = bytes(lg["data"])
-        if int.from_bytes(raw[32:64], "big") == 64:
-            _wad, fax = abi_decode(["uint256", "bytes"], raw)
-        else:
-            (fax,) = abi_decode(["bytes"], raw)
+        fax = note_calldata(bytes(lg["data"]))
         types = spec.signature[spec.signature.index("(") + 1:-1].split(",")   # no tuples in the note signatures
         values = abi_decode(types, bytes(fax)[4:])
         args = dict(zip(spec.args, values))
