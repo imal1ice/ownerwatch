@@ -13,7 +13,7 @@ from eth_abi import decode as abi_decode
 from eth_abi import encode as abi_encode
 from web3 import Web3
 from web3.exceptions import ContractLogicError
-from web3.middleware import ExtraDataToPOAMiddleware
+from web3.middleware import ExtraDataToPOAMiddleware, Web3Middleware
 
 from . import __version__
 from .alerts import redact
@@ -214,10 +214,36 @@ def _dur(seconds: int) -> str:
     return f"{seconds // 60}m" if seconds % 60 == 0 else f"{seconds}s"
 
 
+# how an endpoint says "I do not have that block": the block is ahead of the backend that took the request
+_BLOCK_NOT_HERE_YET = ("block not found", "header not found", "unknown block")
+
+
+class WaitForBlock(Web3Middleware):
+    """A keyless endpoint is often several backends behind one address. A check pins the head block one of them
+    reported, and the next read can land on a backend that has not seen that block yet: "block not found", for a block
+    that is seconds away. The request is sent again, three times over six seconds, before the answer is believed. A
+    block that is truly gone (pruned state on a non-archive node) says the same thing every time and still fails."""
+    pauses = (1, 2, 3)
+
+    def wrap_make_request(self, make_request):
+        def middleware(method, params):
+            response = make_request(method, params)
+            for pause in self.pauses:
+                error = response.get("error") if isinstance(response, dict) else None
+                message = str(error.get("message", "") if isinstance(error, dict) else error or "").lower()
+                if not any(w in message for w in _BLOCK_NOT_HERE_YET):
+                    break
+                time.sleep(pause)
+                response = make_request(method, params)
+            return response
+        return middleware
+
+
 def make_w3(url: str, timeout: int = 30) -> Web3:
     """A Web3 client that also reads blocks on chains with long extraData (Polygon, BSC and other PoA chains)."""
     w3 = Web3(Web3.HTTPProvider(url, request_kwargs={"timeout": timeout}))
     w3.middleware_onion.inject(ExtraDataToPOAMiddleware, layer=0)
+    w3.middleware_onion.add(WaitForBlock)
     # web3 validates every eth_call against the chain id and asks the node for it each time: over half of a long
     # probe's requests. The chain id of an RPC URL does not change, so it is the one answer kept.
     w3.provider.cache_allowed_requests = True

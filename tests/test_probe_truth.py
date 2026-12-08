@@ -566,3 +566,31 @@ def test_a_rate_limit_gets_its_own_advice():
         assert "wait a minute" in _rpc_hint(ValueError(text)) and "another endpoint" in _rpc_hint(ValueError(text))
     assert _rpc_hint(ValueError("the method eth_call does not exist")) == "set probe_rpc_url in the config or pass --rpc with an RPC that serves eth_call"
 
+
+def test_a_block_one_backend_has_not_seen_yet_is_asked_for_again(monkeypatch):
+    """Seen in CI: a check pinned the head block, and the next read came back "block not found" from another backend
+    of the same endpoint. Seconds later the block is there. A block that never arrives still fails."""
+    import ownerwatch.probe as mod
+    slept = []
+    monkeypatch.setattr(mod.time, "sleep", slept.append)
+    not_yet = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32001, "message": "block not found: 0x1959e60"}}
+    answers = [not_yet, not_yet, {"jsonrpc": "2.0", "id": 1, "result": "0x01"}]
+    sent = []
+
+    def make_request(method, params):
+        sent.append(method)
+        return answers[min(len(sent), len(answers)) - 1]
+
+    wrapped = mod.WaitForBlock(None).wrap_make_request(make_request)
+    assert wrapped("eth_getCode", ["0xabc", "0x1959e60"]) == {"jsonrpc": "2.0", "id": 1, "result": "0x01"}
+    assert len(sent) == 3 and slept == [1, 2]
+    sent.clear(), slept.clear()
+    answers[:] = [not_yet]
+    assert wrapped("eth_getCode", ["0xabc", "0x1959e60"]) == not_yet           # never arrives: the error stands
+    assert len(sent) == 4 and slept == [1, 2, 3]
+    sent.clear(), slept.clear()
+    answers[:] = [{"jsonrpc": "2.0", "id": 1, "error": {"code": 3, "message": "execution reverted"}}]
+    wrapped("eth_call", [{}, "latest"])
+    assert len(sent) == 1 and slept == []                                      # anything else is not waited for
+    assert any(m is mod.WaitForBlock or getattr(m, "__name__", "") == "WaitForBlock" for m in mod.make_w3("http://127.0.0.1:1").middleware_onion)
+
